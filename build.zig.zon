@@ -1,0 +1,18 @@
+.{
+    .name = .rubrikator,
+    .version = "0.1.0",
+    .fingerprint = 0xf2ef2d13d7987ac,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .lattice = .{
+            .path = "../lattice",
+        },
+        .vellum = .{
+            .path = "../vellum",
+        },
+        .qwire = .{
+            .path = "../qwire",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "res" },
+}
