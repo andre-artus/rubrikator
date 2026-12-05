@@ -85,6 +85,7 @@ pub const App = struct {
     contents_doc: ?*const dm.Doc = null,
     warn_path: [1024]u8 = undefined,
     find_bar: *lt.Widget = undefined,
+    sidebar_item: ?*lt.MenuItem = null,
     find_box: *lt.TextBox = undefined,
     find_count: *lt.Label = undefined,
     back_button: *lt.Widget = undefined,
@@ -132,6 +133,7 @@ pub const App = struct {
         self.file_tree = try filetree.FileTree.create(gpa);
         self.file_tree.on_open = .of(App, self, onFileChosen);
         self.file_tree.on_root = .of(App, self, onFilesRoot);
+        self.file_tree.index = &self.index;
         self.tabs = try lt.TabView.create(gpa, .{ .pages = &.{
             .{ .title = "Contents", .icon = lt.icons.contents, .content = self.contents.widget() },
             .{ .title = "Files", .icon = lt.icons.folder, .content = self.file_tree.widget() },
@@ -229,7 +231,7 @@ pub const App = struct {
         _ = try edit.add(.{ .text = "Ca&ret browsing", .shortcut = "F7", .on_click = .of(App, self, cmdCaret) });
 
         const view = try bar.addMenu("&View");
-        _ = try view.add(.{ .text = "&Sidebar", .shortcut = "Ctrl+B", .icon = lt.icons.sidebar, .checkable = true, .checked = self.sidebar_shown, .on_click = .of(App, self, cmdSidebar) });
+        self.sidebar_item = try view.add(.{ .text = "&Sidebar", .shortcut = "Ctrl+B", .icon = lt.icons.sidebar, .checkable = true, .checked = self.sidebar_shown, .on_click = .of(App, self, cmdSidebar) });
         try view.addSeparator();
         _ = try view.add(.{ .text = "Zoom &in", .shortcut = "Ctrl+Plus", .icon = lt.icons.zoom_in, .on_click = .of(App, self, cmdZoomIn) });
         _ = try view.add(.{ .text = "Zoom &out", .shortcut = "Ctrl+Minus", .icon = lt.icons.zoom_out, .on_click = .of(App, self, cmdZoomOut) });
@@ -259,6 +261,7 @@ pub const App = struct {
         _ = try go.add(.{ .text = "&Back", .shortcut = "Alt+Left", .icon = lt.icons.back, .on_click = .of(App, self, cmdBack) });
         _ = try go.add(.{ .text = "&Forward", .shortcut = "Alt+Right", .icon = lt.icons.forward, .on_click = .of(App, self, cmdForward) });
         _ = try go.add(.{ .text = "&Up a folder", .shortcut = "Alt+Up", .icon = lt.icons.up, .on_click = .of(App, self, cmdUp) });
+        _ = try go.add(.{ .text = "Filter &files…", .shortcut = "Ctrl+P", .icon = lt.icons.filter, .on_click = .of(App, self, cmdFilterFiles) });
 
         const help = try bar.addMenu("&Help");
         _ = try help.add(.{ .text = "&Command line…", .icon = lt.icons.help, .on_click = .of(App, self, cmdUsage) });
@@ -294,6 +297,7 @@ pub const App = struct {
 
     fn showSidebar(self: *App, on: bool) void {
         self.sidebar_shown = on;
+        if (self.sidebar_item) |it| it.checked = on;
         self.tabs.widget().setVisible(on);
         self.split.widget().invalidateLayout();
     }
@@ -416,6 +420,15 @@ pub const App = struct {
             },
             .key_down => |k| {
                 if (k.key == .escape and in.within(self.find_bar)) return self.closeFind();
+                if (in.within(self.file_tree.filter_box.widget())) switch (k.key) {
+                    .up => return self.file_tree.moveSelection(-1),
+                    .down => return self.file_tree.moveSelection(1),
+                    .escape => {
+                        if (!self.file_tree.clearFilter()) self.ui.setFocus(self.doc.widget());
+                        return;
+                    },
+                    else => {},
+                };
                 if (k.key == .escape and self.warn_bar.close()) return;
                 // Esc with nothing left to close or clear closes the window (as in mdview).
                 if (k.key == .escape and !(k.mods.ctrl or k.mods.alt or k.mods.shift) and in.within(self.doc.widget())) {
@@ -515,6 +528,13 @@ pub const App = struct {
         @memcpy(buf[0..p.len], p);
         buf[p.len] = 0;
         return buf[0..p.len :0];
+    }
+
+    /// Ctrl+P: the Files tab's filter box.
+    fn cmdFilterFiles(self: *App, _: *lt.MenuItem) void {
+        if (!self.sidebar_shown) self.showSidebar(true);
+        self.tabs.select(1);
+        self.file_tree.focusFilter(self.ui);
     }
 
     fn cmdUp(self: *App, _: *lt.MenuItem) void {
