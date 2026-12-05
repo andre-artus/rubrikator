@@ -72,6 +72,9 @@ pub const App = struct {
     split: *lt.Splitter = undefined,
     tabs: *lt.TabView = undefined,
     doc: *DocView = undefined,
+    find_bar: *lt.Widget = undefined,
+    find_box: *lt.TextBox = undefined,
+    find_count: *lt.Label = undefined,
     back_button: *lt.Widget = undefined,
     forward_button: *lt.Widget = undefined,
     /// What the status bar says when no link is under the pointer (owned copy).
@@ -124,7 +127,11 @@ pub const App = struct {
         self.doc.on_hover = .of(App, self, onDocHover);
         self.doc.on_history = .of(App, self, onDocHistory);
         self.doc.on_notice = .of(App, self, onDocNotice);
-        self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = self.doc.widget(), .position = 260, .min_first = 160, .min_second = 300 });
+        self.doc.on_find = .of(App, self, onDocFind);
+        self.find_bar = try self.buildFindBar();
+        self.doc.widget().layout.row = 1;
+        const doc_pane = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .fill }, .children = &.{ self.find_bar, self.doc.widget() } });
+        self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = doc_pane.widget(), .position = 260, .min_first = 160, .min_second = 300 });
         self.split.widget().layout.row = 2;
 
         const root = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .auto, .fill, .auto }, .children = &.{ menu.widget(), tools, self.split.widget(), status_bar.widget() } });
@@ -137,6 +144,35 @@ pub const App = struct {
     }
 
     const welcome_text = "Open a Markdown file (Ctrl+O) or a folder (Ctrl+Shift+O).";
+
+    /// The find strip over the document (Ctrl+F): the query, "i of N", previous, next, close.
+    fn buildFindBar(self: *App) !*lt.Widget {
+        const gpa = self.gpa;
+        self.find_box = try lt.TextBox.create(gpa, .{
+            .placeholder = "Find in the document",
+            .icon = lt.icons.search,
+            .clearable = true,
+            .on_change = .of(App, self, onFindChange),
+            .on_submit = .of(App, self, onFindSubmit),
+            .layout = .{ .col = 0, .align_y = .center },
+        });
+        try self.find_box.widget().setAccessibleName("Find");
+        self.find_count = try lt.Label.create(gpa, .{ .text = "", .variant = .muted, .layout = .{ .col = 1, .align_y = .center, .min_width = 80 } });
+        const prev = try lt.ToolBar.iconButton(gpa, lt.icons.up, "Previous match (Shift+F3)", .of(App, self, onFindPrev));
+        prev.layout.col = 2;
+        const next = try lt.ToolBar.iconButton(gpa, lt.icons.down, "Next match (F3)", .of(App, self, onFindNext));
+        next.layout.col = 3;
+        const close = try lt.ToolBar.iconButton(gpa, lt.icons.close, "Close (Esc)", .of(App, self, onFindClose));
+        close.layout.col = 4;
+        const bar = try lt.Grid.create(gpa, .{
+            .columns = &.{ .fill, .auto, .auto, .auto, .auto },
+            .column_spacing = 6,
+            .children = &.{ self.find_box.widget(), self.find_count.widget(), prev, next, close },
+            .layout = .{ .row = 0, .padding = .{ .left = 8, .right = 8, .top = 4, .bottom = 4 } },
+        });
+        bar.widget().setVisible(false);
+        return bar.widget();
+    }
 
     fn placeholder(gpa: std.mem.Allocator, text: []const u8) !*lt.Widget {
         const l = try lt.Label.create(gpa, .{ .text = text, .variant = .muted, .wrap = true, .layout = .{ .align_x = .center, .align_y = .center, .padding = .all(16) } });
@@ -152,6 +188,11 @@ pub const App = struct {
 
         const edit = try bar.addMenu("&Edit");
         _ = try edit.add(.{ .text = "&Copy", .shortcut = "Ctrl+C", .icon = lt.icons.copy, .on_click = .of(App, self, cmdCopy) });
+        try edit.addSeparator();
+        _ = try edit.add(.{ .text = "&Find…", .shortcut = "Ctrl+F", .icon = lt.icons.search, .on_click = .of(App, self, cmdFind) });
+        _ = try edit.add(.{ .text = "Find &next", .shortcut = "F3", .on_click = .of(App, self, cmdFindNext) });
+        _ = try edit.add(.{ .text = "Find &previous", .shortcut = "Shift+F3", .on_click = .of(App, self, cmdFindPrev) });
+        try edit.addSeparator();
         _ = try edit.add(.{ .text = "Select &all", .shortcut = "Ctrl+A", .on_click = .of(App, self, cmdSelectAll) });
         _ = try edit.add(.{ .text = "&Expand selection", .shortcut = "Ctrl+W", .on_click = .of(App, self, cmdExpand) });
         _ = try edit.add(.{ .text = "&Shrink selection", .shortcut = "Ctrl+Shift+W", .on_click = .of(App, self, cmdShrink) });
@@ -321,12 +362,63 @@ pub const App = struct {
                 else => {},
             },
             .key_down => |k| {
+                if (k.key == .escape and in.within(self.find_bar)) return self.closeFind();
                 // Esc with nothing left to close or clear closes the window (as in mdview).
                 if (k.key == .escape and !(k.mods.ctrl or k.mods.alt or k.mods.shift) and in.within(self.doc.widget())) {
                     if (self.ui.window) |win| win.close();
                 }
             },
         }
+    }
+
+    // ------------------------------------------------------------ find
+
+    fn openFind(self: *App) void {
+        if (self.doc.doc == null) return;
+        self.find_bar.setVisible(true);
+        self.ui.setFocus(self.find_box.widget());
+        self.find_box.selectAll();
+        self.doc.find(self.find_box.text());
+    }
+
+    fn closeFind(self: *App) void {
+        self.doc.closeFind();
+    }
+
+    fn onDocFind(self: *App, d: *DocView) void {
+        var buf: [64]u8 = undefined;
+        self.find_count.setText(d.findStatus(&buf)) catch {};
+        if (!d.find_open and self.find_bar.isVisible()) {
+            const had_focus = if (self.ui.focused) |f| self.find_bar.isAncestorOrSelf(f) else false;
+            self.find_bar.setVisible(false);
+            if (had_focus) self.ui.setFocus(d.widget());
+        }
+    }
+
+    fn onFindChange(self: *App, tb: *lt.TextBox) void {
+        self.doc.find(tb.text());
+    }
+    /// Enter: the next match; Shift+Enter: the previous one.
+    fn onFindSubmit(self: *App, _: *lt.TextBox) void {
+        self.doc.findStep(if (w.GetKeyState(w.VK_SHIFT) < 0) -1 else 1);
+    }
+    fn onFindPrev(self: *App, _: *lt.Button) void {
+        self.doc.findStep(-1);
+    }
+    fn onFindNext(self: *App, _: *lt.Button) void {
+        self.doc.findStep(1);
+    }
+    fn onFindClose(self: *App, _: *lt.Button) void {
+        self.closeFind();
+    }
+    fn cmdFind(self: *App, _: *lt.MenuItem) void {
+        self.openFind();
+    }
+    fn cmdFindNext(self: *App, _: *lt.MenuItem) void {
+        if (self.doc.find_open and self.doc.find_len > 0) self.doc.findStep(1) else self.openFind();
+    }
+    fn cmdFindPrev(self: *App, _: *lt.MenuItem) void {
+        if (self.doc.find_open and self.doc.find_len > 0) self.doc.findStep(-1) else self.openFind();
     }
 
     fn cmdCopy(self: *App, _: *lt.MenuItem) void {

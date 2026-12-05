@@ -122,6 +122,14 @@ pub const DocView = struct {
     expand_hist: dm.ExpandStack = .{},
     caret_timer: usize = 0,
     autoscroll_timer: usize = 0,
+    // Find (Ctrl+F): every match highlighted, the current one brighter.
+    find_open: bool = false,
+    find_query: [256]u16 = undefined,
+    find_len: usize = 0,
+    matches: std.ArrayList(dm.Span) = .empty,
+    match_current: ?usize = null,
+    /// The find strip's height over the top of the document (matches scroll clear of it).
+    find_cover: f32 = 0,
     /// Dragging a wide block's sideways scroll bar.
     hdrag: ?struct { block: usize, x0: f32, sx0: f32, ratio: f32 } = null,
 
@@ -139,6 +147,8 @@ pub const DocView = struct {
     on_history: lt.Callback(*DocView) = .none,
     /// A short message for the status bar (`notice`).
     on_notice: lt.Callback(*DocView) = .none,
+    /// The matches changed ("i of N").
+    on_find: lt.Callback(*DocView) = .none,
     jumped_block: u32 = 0,
     notice: []const u8 = "",
 
@@ -203,6 +213,7 @@ pub const DocView = struct {
         for (self.forward.items) |e| gpa.free(e.path);
         self.back.deinit(gpa);
         self.forward.deinit(gpa);
+        self.matches.deinit(gpa);
         gpa.destroy(self);
     }
 
@@ -303,6 +314,7 @@ pub const DocView = struct {
             self.jumped_block = @intCast(i);
             self.on_jump.call(self);
         }
+        if (self.find_open) self.refreshMatches();
         self.layout_ms = util.msSince(t0);
         self.last_commit = util.qpc();
         self.on_change.call(self);
@@ -1342,6 +1354,88 @@ pub const DocView = struct {
         }
     }
 
+    // ------------------------------------------------------------ find
+
+    /// Shows the matches of `query` (UTF-8), starting from the first one on screen.
+    pub fn find(self: *DocView, query: []const u8) void {
+        self.find_open = true;
+        var buf: [256]u16 = undefined;
+        const q = util.utf8ToUtf16z(query[0..@min(query.len, 200)], &buf) orelse buf[0..0 :0];
+        @memcpy(self.find_query[0..q.len], q);
+        self.find_len = q.len;
+        self.refreshMatches();
+        self.match_current = null;
+        if (self.matches.items.len > 0) {
+            const r = self.base.contentRect();
+            const top = self.posAtPoint(.{ .x = r.x + 1, .y = r.y + self.find_cover + 1 });
+            var i: usize = 0;
+            while (i < self.matches.items.len and self.matches.items[i].start < top) i += 1;
+            self.match_current = if (i < self.matches.items.len) i else 0;
+            self.scrollToMatch();
+        }
+        self.base.invalidate();
+        self.on_find.call(self);
+    }
+
+    fn refreshMatches(self: *DocView) void {
+        const d = self.doc orelse return;
+        d.findAll(gpa, self.find_query[0..self.find_len], &self.matches) catch {};
+        if (self.match_current) |i| if (i >= self.matches.items.len) {
+            self.match_current = if (self.matches.items.len > 0) 0 else null;
+        };
+    }
+
+    /// F3 / Shift+F3: the next or previous match (wrapping).
+    pub fn findStep(self: *DocView, dir: i32) void {
+        const n = self.matches.items.len;
+        if (n == 0) return;
+        const cur: i64 = if (self.match_current) |i| @intCast(i) else -1;
+        self.match_current = @intCast(@mod(cur + dir, @as(i64, @intCast(n))));
+        self.scrollToMatch();
+        self.base.invalidate();
+        self.on_find.call(self);
+    }
+
+    /// Closes find, leaving the current match selected (Ctrl+C copies it).
+    pub fn closeFind(self: *DocView) void {
+        if (!self.find_open) return;
+        self.find_open = false;
+        if (self.match_current) |i| if (i < self.matches.items.len) {
+            const m = self.matches.items[i];
+            self.expand_hist.clear();
+            self.caret_x = null;
+            self.sel_a = m.start;
+            self.sel_b = m.start + m.len;
+            if (self.caret_browsing) {
+                self.caret_pos = self.sel_b;
+                self.caret_active = true;
+            }
+        };
+        self.base.invalidate();
+        self.on_find.call(self);
+    }
+
+    /// "3 of 12", "No matches" or "" (nothing typed).
+    pub fn findStatus(self: *const DocView, buf: []u8) []const u8 {
+        if (self.find_len == 0) return "";
+        if (self.matches.items.len == 0) return "No matches";
+        const cur = (self.match_current orelse 0) + 1;
+        return std.fmt.bufPrint(buf, "{d} of {d}", .{ cur, self.matches.items.len }) catch "";
+    }
+
+    /// Scrolls so the current match is comfortably in view (about a third down), sideways too.
+    fn scrollToMatch(self: *DocView) void {
+        const d = self.doc orelse return;
+        const i = self.match_current orelse return;
+        if (!self.laidOut()) self.relayout();
+        self.v.ensurePos(&self.res, d, &self.imgs, self.matches.items[i].start);
+        self.v.revealX(d, self.matches.items[i]);
+        const r = self.v.rangeTop(d, self.matches.items[i]) orelse return;
+        const top = self.scroll + self.find_cover + 20;
+        const bottom = self.scroll + self.viewH() - 20;
+        if (r.y < top or r.y + r.h > bottom) self.scrollTo(r.y - self.viewH() / 3);
+    }
+
     // ------------------------------------------------------------ history
 
     fn currentPlace(self: *const DocView) ?view.Place {
@@ -1465,6 +1559,8 @@ pub const DocView = struct {
                 .sel_b = @max(self.sel_a, self.sel_b),
                 .caret = if (self.caret_active) self.caret_pos else null,
                 .dpi = self.dpi,
+                .matches = if (self.find_open) self.matches.items else &.{},
+                .current = if (self.find_open) self.match_current else null,
             }, r.x, self.scroll - r.y, r.h);
             self.paintPill(rt, r);
         } else {
@@ -1638,7 +1734,7 @@ pub const DocView = struct {
             .home => if (self.hasCaretOrSelection()) self.moveCaret(.line_home, shift) else self.scrollTo(0),
             .end => if (self.hasCaretOrSelection()) self.moveCaret(.line_end, shift) else self.scrollTo(self.v.height),
             .backspace => self.navigate(.back),
-            .escape => return self.escape(),
+            .escape => if (self.find_open) self.closeFind() else return self.escape(),
             else => return false,
         }
         return true;
