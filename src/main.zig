@@ -174,7 +174,13 @@ pub const App = struct {
 
     /// After the Ui is destroyed.
     pub fn deinit(self: *App) void {
-        if (self.ui_built) self.file_tree.stopScanner();
+        // The panels' own state (their widgets went with the Ui).
+        if (self.ui_built) {
+            self.file_tree.destroy();
+            self.contents.destroy();
+            self.search_panel.destroy();
+            self.warn_bar.destroy();
+        }
         self.root_watch.stop();
         self.doc_watch.stop();
         if (self.recent) |r| r.destroy();
