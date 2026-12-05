@@ -101,6 +101,30 @@ pub const DocView = struct {
     forward: std.ArrayList(HistoryEntry) = .empty,
     find_by_name: ?FindByName = null,
 
+    // Selection: anchor and focus positions in doc.text (unordered).
+    sel_a: u32 = 0,
+    sel_b: u32 = 0,
+    /// The left button is down in the text, dragging out a selection.
+    selecting: bool = false,
+    /// The drag moved: not a click.
+    sel_moved: bool = false,
+    down_pos: lt.gfx.Point = .{},
+    /// The last double click (a third click selects the paragraph).
+    dbl_ms: i64 = 0,
+    dbl_pos: lt.gfx.Point = .{},
+    // The caret: placed by a click (hidden after 8 s idle) or kept by caret browsing (F7).
+    caret_active: bool = false,
+    caret_browsing: bool = false,
+    caret_pos: u32 = 0,
+    /// The column kept while moving up and down.
+    caret_x: ?f32 = null,
+    /// Ctrl+W history, for Ctrl+Shift+W.
+    expand_hist: dm.ExpandStack = .{},
+    caret_timer: usize = 0,
+    autoscroll_timer: usize = 0,
+    /// Dragging a wide block's sideways scroll bar.
+    hdrag: ?struct { block: usize, x0: f32, sx0: f32, ratio: f32 } = null,
+
     /// A document was loaded or reloaded, or its layout changed (title, contents, warnings).
     on_change: lt.Callback(*DocView) = .none,
     /// The scroll position changed (the contents' current section).
@@ -407,6 +431,19 @@ pub const DocView = struct {
         self.laid_w = -1;
         self.down_link = null;
         self.setHoverLink(null);
+        self.sel_a = 0;
+        self.sel_b = 0;
+        self.caret_x = null;
+        self.expand_hist.clear();
+        if (self.caret_browsing) {
+            const p = if (keep_scroll) d.clampNavPos(self.caret_pos) else d.firstNavPos();
+            if (p) |pos| {
+                self.caret_pos = pos;
+                self.caret_active = true;
+            } else self.caret_active = false;
+        } else {
+            self.hideCaret();
+        }
         self.base.invalidate();
         self.on_change.call(self);
         return true;
@@ -901,6 +938,410 @@ pub const DocView = struct {
         rt.popClip();
     }
 
+    // ------------------------------------------------------------ selection and caret
+
+    const caret_idle_ms: u32 = 8000;
+
+    fn posAtPoint(self: *const DocView, p: lt.gfx.Point) u32 {
+        const d = self.doc orelse return 0;
+        const r = self.base.contentRect();
+        return self.v.posAt(d, p.x - r.x, p.y - r.y + self.scroll);
+    }
+
+    pub fn hasSelection(self: *const DocView) bool {
+        return self.sel_a != self.sel_b;
+    }
+
+    fn hasCaretOrSelection(self: *const DocView) bool {
+        return self.caret_active or self.sel_a != self.sel_b;
+    }
+
+    fn setSelection(self: *DocView, a: u32, b: u32) void {
+        self.sel_a = a;
+        self.sel_b = b;
+        self.base.invalidate();
+    }
+
+    /// The caret follows the selection's end in caret browsing; otherwise a selection hides it.
+    fn caretFollowsSelection(self: *DocView) void {
+        if (self.caret_browsing) {
+            self.caret_pos = self.sel_b;
+            self.caret_active = true;
+        } else {
+            self.hideCaret();
+        }
+    }
+
+    fn resetCaretIdleTimer(self: *DocView) void {
+        if (!self.caret_active or self.caret_browsing) return;
+        const ui = self.base.ui orelse return;
+        if (self.caret_timer != 0) ui.stopTimer(self.caret_timer);
+        self.caret_timer = ui.startTimer(&self.base, caret_idle_ms);
+    }
+
+    fn stopCaretTimer(self: *DocView) void {
+        if (self.caret_timer == 0) return;
+        if (self.base.ui) |ui| ui.stopTimer(self.caret_timer);
+        self.caret_timer = 0;
+    }
+
+    fn placeCaret(self: *DocView, pos: u32) void {
+        self.caret_active = true;
+        self.caret_pos = pos;
+        self.caret_x = null;
+        self.resetCaretIdleTimer();
+        self.base.invalidate();
+    }
+
+    fn hideCaret(self: *DocView) void {
+        self.stopCaretTimer();
+        if (!self.caret_active and self.caret_x == null) return;
+        self.caret_active = false;
+        self.caret_x = null;
+        self.base.invalidate();
+    }
+
+    fn isPosInView(self: *const DocView, pos: u32) bool {
+        const d = self.doc orelse return false;
+        const cr = self.v.caretRect(d, pos) orelse return false;
+        return cr.y + cr.h > self.scroll and cr.y < self.scroll + self.viewH();
+    }
+
+    /// F7: a caret that stays, moved with the keyboard to select text.
+    pub fn toggleCaretBrowsing(self: *DocView) void {
+        if (self.caret_browsing) {
+            self.caret_browsing = false;
+            self.hideCaret();
+            return;
+        }
+        const d = self.doc orelse return;
+        if (!self.laidOut()) self.relayout();
+        self.caret_browsing = true;
+        self.stopCaretTimer();
+        self.caret_x = null;
+        defer self.base.invalidate();
+        if (self.caret_active and self.isPosInView(self.caret_pos)) return;
+        if (self.sel_a != self.sel_b and (self.isPosInView(self.sel_b) or self.isPosInView(self.sel_a))) {
+            self.caret_active = true;
+            self.caret_pos = self.sel_b;
+            return;
+        }
+        const pos = self.v.firstVisibleLineStart(&self.res, d, &self.imgs, self.scroll, self.scroll + self.viewH()) orelse d.firstNavPos() orelse {
+            self.caret_browsing = false;
+            return;
+        };
+        self.caret_active = true;
+        self.caret_pos = pos;
+        self.sel_a = pos;
+        self.sel_b = pos;
+        self.expand_hist.clear();
+        if (!self.isPosInView(pos)) self.revealCaret(pos);
+    }
+
+    fn revealCaret(self: *DocView, pos: u32) void {
+        const d = self.doc orelse return;
+        self.v.ensurePos(&self.res, d, &self.imgs, pos);
+        _ = self.v.revealCaretX(d, pos);
+        const cr = self.v.caretRect(d, pos) orelse return;
+        const pad: f32 = 8;
+        if (cr.y < self.scroll + pad) {
+            self.scrollTo(cr.y - pad);
+        } else if (cr.y + cr.h > self.scroll + self.viewH() - pad) {
+            self.scrollTo(cr.y + cr.h - self.viewH() + pad);
+        }
+    }
+
+    fn revealSelectionRange(self: *DocView, sp: dm.Span) void {
+        const d = self.doc orelse return;
+        if (sp.len == 0) return self.revealCaret(sp.start);
+        const rect = self.v.rangeSpanRect(&self.res, d, &self.imgs, sp) orelse return;
+        const top = self.scroll;
+        const bot = self.scroll + self.viewH();
+        const avail_h = @max(1, bot - top);
+        const pad: f32 = 12;
+        if (rect.bot <= top or rect.top >= bot) {
+            self.scrollTo(rect.top - @min(48, avail_h / 4));
+        } else if (rect.bot - rect.top <= avail_h - 2 * pad) {
+            if (rect.top < top + pad) {
+                self.scrollTo(rect.top - pad);
+            } else if (rect.bot > bot - pad) {
+                self.scrollTo(rect.bot - self.viewH() + pad);
+            }
+        }
+    }
+
+    const CaretMove = enum { char_left, char_right, word_left, word_right, line_up, line_down, line_home, line_end, doc_start, doc_end };
+
+    fn moveCaret(self: *DocView, move: CaretMove, extend_sel: bool) void {
+        const d = self.doc orelse return;
+        if (!self.laidOut()) self.relayout();
+        const raw_cur = if (self.sel_a != self.sel_b) self.sel_b else if (self.caret_active) self.caret_pos else return;
+        const cur = d.clampNavPos(raw_cur) orelse return;
+        self.expand_hist.clear();
+        var new_pos: u32 = cur;
+        if (!extend_sel and self.sel_a != self.sel_b and (move == .char_left or move == .char_right)) {
+            self.caret_x = null;
+            const target = if (move == .char_left) @min(self.sel_a, self.sel_b) else @max(self.sel_a, self.sel_b);
+            new_pos = d.clampNavPos(target) orelse cur;
+        } else {
+            if (move != .line_up and move != .line_down) self.caret_x = null;
+            new_pos = switch (move) {
+                .line_up, .line_down => blk: {
+                    if (self.caret_x == null) {
+                        self.v.ensurePos(&self.res, d, &self.imgs, cur);
+                        self.caret_x = if (self.v.caretRect(d, cur)) |cr| cr.x else 0;
+                    }
+                    break :blk self.v.moveLine(&self.res, d, &self.imgs, cur, if (move == .line_up) .up else .down, self.caret_x.?);
+                },
+                .char_left => d.stepLeft(cur),
+                .char_right => d.stepRight(cur),
+                .word_left => d.stepWordLeft(cur),
+                .word_right => d.stepWordRight(cur),
+                .line_home => self.v.lineEdge(&self.res, d, &self.imgs, cur, .home),
+                .line_end => self.v.lineEdge(&self.res, d, &self.imgs, cur, .end),
+                .doc_start => d.firstNavPos() orelse 0,
+                .doc_end => d.lastNavPos() orelse 0,
+            };
+        }
+        if (extend_sel) {
+            self.sel_a = if (self.sel_a != self.sel_b) self.sel_a else cur;
+            self.sel_b = new_pos;
+        } else {
+            self.sel_a = new_pos;
+            self.sel_b = new_pos;
+        }
+        self.caret_active = true;
+        self.caret_pos = new_pos;
+        self.resetCaretIdleTimer();
+        switch (move) {
+            .doc_start => self.scrollTo(0),
+            .doc_end => self.scrollTo(self.maxScroll()),
+            else => self.revealCaret(new_pos),
+        }
+        self.base.invalidate();
+    }
+
+    /// Ctrl+W: the next larger unit around the selection (word, sentence, paragraph, ...).
+    pub fn expandSelection(self: *DocView) void {
+        const d = self.doc orelse return;
+        if (!self.laidOut()) self.relayout();
+        const cur: dm.SelRange = if (self.sel_a != self.sel_b)
+            .{ .a = self.sel_a, .b = self.sel_b, .caret = self.caret_active }
+        else if (self.caret_active)
+            .{ .a = self.caret_pos, .b = self.caret_pos, .caret = true }
+        else if (self.mouse_inside) blk: {
+            const pos = self.textPosAtPoint(self.mouse) orelse return;
+            break :blk .{ .a = pos, .b = pos, .caret = false };
+        } else return;
+        const next = d.expandSelection(cur.lo(), cur.hi()) orelse return;
+        self.expand_hist.push(cur);
+        self.sel_a = next.start;
+        self.sel_b = next.start + next.len;
+        self.caret_x = null;
+        if (self.caret_browsing or self.caret_active) {
+            self.caret_active = true;
+            self.caret_pos = self.sel_b;
+            self.resetCaretIdleTimer();
+        }
+        self.revealSelectionRange(next);
+        self.base.invalidate();
+    }
+
+    /// Ctrl+Shift+W: back to what Ctrl+W expanded from.
+    pub fn shrinkSelection(self: *DocView) void {
+        if (self.doc == null) return;
+        const prev = self.expand_hist.pop() orelse return;
+        if (!self.laidOut()) self.relayout();
+        self.sel_a = prev.a;
+        self.sel_b = prev.b;
+        self.caret_x = null;
+        if (self.caret_browsing or prev.caret) {
+            self.caret_active = true;
+            self.caret_pos = prev.b;
+            self.resetCaretIdleTimer();
+        } else {
+            self.hideCaret();
+        }
+        if (prev.lo() < prev.hi()) {
+            self.revealSelectionRange(.{ .start = prev.lo(), .len = prev.hi() - prev.lo() });
+        } else if (self.caret_active) {
+            self.revealCaret(self.caret_pos);
+        }
+        self.base.invalidate();
+    }
+
+    pub fn selectAll(self: *DocView) void {
+        const d = self.doc orelse return;
+        self.expand_hist.clear();
+        self.caret_x = null;
+        self.setSelection(0, @intCast(d.text.items.len));
+        if (self.caret_browsing) {
+            self.caret_pos = @intCast(d.text.items.len);
+            self.caret_active = true;
+        }
+    }
+
+    /// Esc: clears the selection, then the caret. Returns false when there was neither.
+    pub fn escape(self: *DocView) bool {
+        if (self.sel_a != self.sel_b) {
+            self.expand_hist.clear();
+            self.caret_x = null;
+            if (self.caret_browsing) {
+                self.setSelection(self.caret_pos, self.caret_pos);
+            } else {
+                self.setSelection(0, 0);
+                self.hideCaret();
+            }
+            return true;
+        }
+        if (self.caret_active or self.caret_browsing) {
+            self.expand_hist.clear();
+            self.caret_browsing = false;
+            self.hideCaret();
+            return true;
+        }
+        return false;
+    }
+
+    /// The selected text (tables tab-separated, formulas as LaTeX) as UTF-8 (owned), or null.
+    pub fn selectedText(self: *const DocView, alloc: std.mem.Allocator) ?[]u8 {
+        const d = self.doc orelse return null;
+        const a = @min(self.sel_a, self.sel_b);
+        const b = @max(self.sel_a, self.sel_b);
+        if (a == b) return null;
+        var text: std.ArrayList(u16) = .empty;
+        defer text.deinit(alloc);
+        d.copyText(alloc, a, b, &text) catch return null;
+        return std.unicode.utf16LeToUtf8Alloc(alloc, text.items) catch null;
+    }
+
+    /// Ctrl+C: copies the selection. Returns whether there was one.
+    pub fn copySelection(self: *DocView) bool {
+        const t = self.selectedText(gpa) orelse return false;
+        defer gpa.free(t);
+        self.resetCaretIdleTimer();
+        self.platform.setClipboardText(t) catch return false;
+        return true;
+    }
+
+    fn extendSelectionTo(self: *DocView, p: lt.gfx.Point) void {
+        const r = self.base.contentRect();
+        const pos = self.posAtPoint(.{ .x = p.x, .y = std.math.clamp(p.y, r.y, r.bottom() - 1) });
+        if (pos != self.sel_b) self.setSelection(self.sel_a, pos);
+    }
+
+    fn autoScroll(self: *DocView) void {
+        if (!self.selecting) return self.stopAutoscroll();
+        const r = self.base.contentRect();
+        const dy = if (self.mouse.y < r.y) self.mouse.y - r.y else if (self.mouse.y > r.bottom()) self.mouse.y - r.bottom() else 0;
+        if (dy == 0) return;
+        self.scrollTo(self.scroll + std.math.clamp(dy, -80, 80));
+        self.extendSelectionTo(self.mouse);
+    }
+
+    fn stopAutoscroll(self: *DocView) void {
+        if (self.autoscroll_timer == 0) return;
+        if (self.base.ui) |ui| ui.stopTimer(self.autoscroll_timer);
+        self.autoscroll_timer = 0;
+    }
+
+    /// A left press in the document: caret, selection start, word or paragraph.
+    fn onLeftDown(self: *DocView, b: lt.platform.ButtonEvent) void {
+        const d = self.doc orelse return;
+        const pos = self.posAtPoint(b.pos);
+        self.expand_hist.clear();
+        self.caret_x = null;
+        if (b.clicks >= 2) {
+            const word = d.wordAt(pos);
+            self.setSelection(word.start, word.start + word.len);
+            self.caretFollowsSelection();
+            self.dbl_ms = @as(i64, @intCast(w.GetTickCount64()));
+            self.dbl_pos = b.pos;
+            return;
+        }
+        // The third click of a triple click: the whole paragraph.
+        if (@as(i64, @intCast(w.GetTickCount64())) - self.dbl_ms <= w.GetDoubleClickTime() and @abs(b.pos.x - self.dbl_pos.x) < 4 and @abs(b.pos.y - self.dbl_pos.y) < 4) {
+            if (d.spanAt(pos)) |sp| {
+                self.setSelection(sp.start, sp.start + sp.len);
+                self.caretFollowsSelection();
+            }
+            self.dbl_ms = 0;
+            return;
+        }
+        const text_pos = self.textPosAtPoint(b.pos);
+        const link = self.linkAtPoint(b.pos);
+        if (b.mods.shift) {
+            if (self.sel_a == self.sel_b and self.caret_active) self.sel_a = self.caret_pos;
+            self.sel_b = pos; // extend
+            if (text_pos != null or self.caret_browsing) {
+                self.caret_pos = pos;
+                self.caret_active = true;
+                self.resetCaretIdleTimer();
+            }
+        } else {
+            self.sel_a = pos;
+            self.sel_b = pos;
+            if (text_pos) |tp| {
+                if (!self.linkWillNavigate(link)) {
+                    self.placeCaret(tp);
+                } else if (!self.caret_browsing) {
+                    self.hideCaret();
+                }
+            } else if (!self.caret_browsing) {
+                self.hideCaret();
+            }
+        }
+        self.selecting = true;
+        self.sel_moved = b.mods.shift;
+        self.down_pos = b.pos;
+        self.down_link = link;
+        self.base.invalidate();
+    }
+
+    fn onSelectDrag(self: *DocView, p: lt.gfx.Point) void {
+        if (@abs(p.x - self.down_pos.x) > 3 or @abs(p.y - self.down_pos.y) > 3) self.sel_moved = true;
+        if (self.sel_moved) {
+            self.extendSelectionTo(p);
+            if (self.sel_a != self.sel_b) self.caretFollowsSelection();
+        }
+        // Past the top or bottom edge: keep scrolling while the button is held.
+        const r = self.base.contentRect();
+        const outside = p.y < r.y or p.y > r.bottom();
+        if (outside and self.autoscroll_timer == 0) {
+            if (self.base.ui) |ui| self.autoscroll_timer = ui.startTimer(&self.base, 30);
+        } else if (!outside) self.stopAutoscroll();
+    }
+
+    // --- wide blocks (code, tables, formulas) scroll sideways
+
+    /// The wide block whose scroll bar is at `p`.
+    fn barAtPoint(self: *const DocView, p: lt.gfx.Point) ?usize {
+        if (self.doc == null or !self.laidOut() or !self.inContent(p)) return null;
+        const r = self.base.contentRect();
+        return self.v.barAt(p.x - r.x, p.y - r.y + self.scroll);
+    }
+
+    fn scrollWide(self: *DocView, p: lt.gfx.Point, dx: f32) bool {
+        if (self.doc == null or !self.laidOut() or !self.inContent(p)) return false;
+        const r = self.base.contentRect();
+        const i = self.v.wideAt(p.x - r.x, p.y - r.y + self.scroll) orelse return false;
+        if (self.v.setScrollX(i, self.v.items[i].sx + dx)) self.base.invalidate();
+        return true;
+    }
+
+    /// A press on a wide block's bar: drag the thumb, or page.
+    fn onBarDown(self: *DocView, i: usize, p: lt.gfx.Point) void {
+        const it = self.v.items[i];
+        const bar = view.hbar(it).?;
+        const dx = p.x - self.base.contentRect().x;
+        if (dx >= bar.thumb.left and dx < bar.thumb.right) {
+            self.hdrag = .{ .block = i, .x0 = p.x, .sx0 = it.sx, .ratio = self.v.barRatio(i) };
+        } else {
+            _ = self.v.setScrollX(i, it.sx + (if (dx < bar.thumb.left) -it.w else it.w) * 0.8); // page
+            self.base.invalidate();
+        }
+    }
+
     // ------------------------------------------------------------ history
 
     fn currentPlace(self: *const DocView) ?view.Place {
@@ -1019,7 +1460,12 @@ pub const DocView = struct {
         rt.fillRect(.{ .left = r.x, .top = r.y, .right = r.right(), .bottom = r.bottom() }, bg);
         if (self.doc) |d| {
             self.imgs.realize(rt);
-            self.v.paint(rt, &self.res, d, &self.imgs, .{ .dpi = self.dpi }, r.x, self.scroll - r.y, r.h);
+            self.v.paint(rt, &self.res, d, &self.imgs, .{
+                .sel_a = @min(self.sel_a, self.sel_b),
+                .sel_b = @max(self.sel_a, self.sel_b),
+                .caret = if (self.caret_active) self.caret_pos else null,
+                .dpi = self.dpi,
+            }, r.x, self.scroll - r.y, r.h);
             self.paintPill(rt, r);
         } else {
             self.paintMessage(rt, r, self.error_msg orelse self.message);
@@ -1068,7 +1514,12 @@ pub const DocView = struct {
     fn onMove(self: *DocView, p: lt.gfx.Point) void {
         self.mouse = p;
         self.mouse_inside = true;
-        self.hover_text = self.textPosAtPoint(p) != null;
+        const bh = self.barAtPoint(p);
+        if (bh != self.v.bar_hover) {
+            self.v.bar_hover = bh;
+            self.base.invalidate();
+        }
+        self.hover_text = bh == null and self.textPosAtPoint(p) != null;
         self.setHoverLink(self.linkAtPoint(p));
         self.updateCursor();
     }
@@ -1076,7 +1527,14 @@ pub const DocView = struct {
     fn event(wd: *lt.Widget, ctx: *lt.core.EventContext, e: lt.core.Event) void {
         const self = wd.as(DocView);
         switch (e) {
-            .timer => |id| if (id == self.idle_timer) self.idleSlice(),
+            .timer => |id| if (id == self.idle_timer) {
+                self.idleSlice();
+            } else if (id == self.autoscroll_timer) {
+                self.autoScroll();
+            } else if (id == self.caret_timer) {
+                self.stopCaretTimer();
+                if (self.caret_active and !self.caret_browsing) self.hideCaret();
+            },
             else => {},
         }
         if (!ctx.isTargetOrBubble()) return;
@@ -1084,12 +1542,26 @@ pub const DocView = struct {
             .wheel => |wh| {
                 if (wh.mods.ctrl) {
                     self.zoom(if (wh.delta.y > 0) 1.1 else 1.0 / 1.1);
+                } else if (wh.delta.x != 0) {
+                    _ = self.scrollWide(wh.pos, wh.delta.x * 3 * self.lineStep());
+                } else if (wh.mods.shift) {
+                    _ = self.scrollWide(wh.pos, -wh.delta.y * 3 * self.lineStep()); // wheel down: right
                 } else {
                     self.scrollBy(-wh.delta.y * 3 * self.lineStep());
+                    if (self.caret_active and !self.caret_browsing and !self.isPosInView(self.caret_pos)) self.hideCaret();
                 }
                 ctx.handle();
             },
-            .pointer_move => |m| self.onMove(m.pos),
+            .pointer_move => |m| {
+                self.mouse = m.pos;
+                if (self.hdrag) |dr| {
+                    if (self.v.setScrollX(dr.block, dr.sx0 + (m.pos.x - dr.x0) * dr.ratio)) wd.invalidate();
+                } else if (self.selecting) {
+                    self.onSelectDrag(m.pos);
+                } else {
+                    self.onMove(m.pos);
+                }
+            },
             .pointer_leave => {
                 self.mouse_inside = false;
                 self.hover_text = false;
@@ -1098,9 +1570,11 @@ pub const DocView = struct {
             .pointer_down => |b| switch (b.button) {
                 .left => {
                     ctx.focus(wd);
-                    self.down_link = self.linkAtPoint(b.pos);
                     ctx.capture(wd);
                     ctx.handle();
+                    if (self.barAtPoint(b.pos)) |i| return self.onBarDown(i, b.pos);
+                    if (!self.inContent(b.pos)) return;
+                    self.onLeftDown(b);
                 },
                 .back => {
                     self.navigate(.back);
@@ -1113,12 +1587,23 @@ pub const DocView = struct {
                 else => {},
             },
             .pointer_up => |b| if (b.button == .left) {
+                ctx.handle();
+                self.hdrag = null;
+                self.stopAutoscroll();
+                const moved = self.sel_moved;
+                const was_selecting = self.selecting;
+                self.selecting = false;
                 const dl = self.down_link;
                 self.down_link = null;
-                if (dl) |l| if (self.linkAtPoint(b.pos) == l and self.linkWillNavigate(l)) self.followLink(l);
-                ctx.handle();
+                // A click without dragging follows a link (down and up on the same one).
+                if (was_selecting and !moved) if (dl) |l| if (self.linkAtPoint(b.pos) == l and self.linkWillNavigate(l)) self.followLink(l);
             },
-            .capture_lost => self.down_link = null,
+            .capture_lost => {
+                self.down_link = null;
+                self.selecting = false;
+                self.hdrag = null;
+                self.stopAutoscroll();
+            },
             .key_down => |k| if (self.onKey(k)) ctx.handle(),
             else => {},
         }
@@ -1127,23 +1612,33 @@ pub const DocView = struct {
     fn onKey(self: *DocView, k: lt.platform.KeyEvent) bool {
         if (k.mods.alt) return false;
         const page = self.pageStep();
+        const shift = k.mods.shift;
         if (k.mods.ctrl) {
             switch (k.key) {
-                .home => self.scrollTo(0),
-                .end => self.scrollTo(self.v.height),
+                .w => if (shift) self.shrinkSelection() else self.expandSelection(),
+                .a => self.selectAll(),
+                .c => if (!self.copySelection()) return false,
+                .left => if (self.hasCaretOrSelection()) self.moveCaret(.word_left, shift) else return false,
+                .right => if (self.hasCaretOrSelection()) self.moveCaret(.word_right, shift) else return false,
+                .home => if (self.hasCaretOrSelection()) self.moveCaret(.doc_start, shift) else self.scrollTo(0),
+                .end => if (self.hasCaretOrSelection()) self.moveCaret(.doc_end, shift) else self.scrollTo(self.v.height),
                 else => return false,
             }
             return true;
         }
         switch (k.key) {
-            .up => self.scrollBy(-self.lineStep()),
-            .down => self.scrollBy(self.lineStep()),
+            .f7 => self.toggleCaretBrowsing(),
+            .left => if (self.hasCaretOrSelection()) self.moveCaret(.char_left, shift) else return false,
+            .right => if (self.hasCaretOrSelection()) self.moveCaret(.char_right, shift) else return false,
+            .up => if (self.hasCaretOrSelection()) self.moveCaret(.line_up, shift) else self.scrollBy(-self.lineStep()),
+            .down => if (self.hasCaretOrSelection()) self.moveCaret(.line_down, shift) else self.scrollBy(self.lineStep()),
             .page_up => self.scrollBy(-page),
             .page_down => self.scrollBy(page),
             .space => self.scrollBy(if (k.mods.shift) -page else page),
-            .home => self.scrollTo(0),
-            .end => self.scrollTo(self.v.height),
+            .home => if (self.hasCaretOrSelection()) self.moveCaret(.line_home, shift) else self.scrollTo(0),
+            .end => if (self.hasCaretOrSelection()) self.moveCaret(.line_end, shift) else self.scrollTo(self.v.height),
             .backspace => self.navigate(.back),
+            .escape => return self.escape(),
             else => return false,
         }
         return true;

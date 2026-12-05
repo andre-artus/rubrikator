@@ -150,6 +150,14 @@ pub const App = struct {
         try file.addSeparator();
         _ = try file.add(.{ .text = "&Close", .shortcut = "Ctrl+F4", .icon = lt.icons.close, .on_click = .of(App, self, cmdExit) });
 
+        const edit = try bar.addMenu("&Edit");
+        _ = try edit.add(.{ .text = "&Copy", .shortcut = "Ctrl+C", .icon = lt.icons.copy, .on_click = .of(App, self, cmdCopy) });
+        _ = try edit.add(.{ .text = "Select &all", .shortcut = "Ctrl+A", .on_click = .of(App, self, cmdSelectAll) });
+        _ = try edit.add(.{ .text = "&Expand selection", .shortcut = "Ctrl+W", .on_click = .of(App, self, cmdExpand) });
+        _ = try edit.add(.{ .text = "&Shrink selection", .shortcut = "Ctrl+Shift+W", .on_click = .of(App, self, cmdShrink) });
+        try edit.addSeparator();
+        _ = try edit.add(.{ .text = "Ca&ret browsing", .shortcut = "F7", .on_click = .of(App, self, cmdCaret) });
+
         const view = try bar.addMenu("&View");
         _ = try view.add(.{ .text = "&Sidebar", .shortcut = "Ctrl+B", .icon = lt.icons.sidebar, .checkable = true, .checked = self.sidebar_shown, .on_click = .of(App, self, cmdSidebar) });
         try view.addSeparator();
@@ -312,8 +320,29 @@ pub const App = struct {
                 .forward => self.doc.navigate(.forward),
                 else => {},
             },
-            .key_down => {},
+            .key_down => |k| {
+                // Esc with nothing left to close or clear closes the window (as in mdview).
+                if (k.key == .escape and !(k.mods.ctrl or k.mods.alt or k.mods.shift) and in.within(self.doc.widget())) {
+                    if (self.ui.window) |win| win.close();
+                }
+            },
         }
+    }
+
+    fn cmdCopy(self: *App, _: *lt.MenuItem) void {
+        _ = self.doc.copySelection();
+    }
+    fn cmdSelectAll(self: *App, _: *lt.MenuItem) void {
+        self.doc.selectAll();
+    }
+    fn cmdExpand(self: *App, _: *lt.MenuItem) void {
+        self.doc.expandSelection();
+    }
+    fn cmdShrink(self: *App, _: *lt.MenuItem) void {
+        self.doc.shrinkSelection();
+    }
+    fn cmdCaret(self: *App, _: *lt.MenuItem) void {
+        self.doc.toggleCaretBrowsing();
     }
 
     fn cmdBack(self: *App, _: *lt.MenuItem) void {
