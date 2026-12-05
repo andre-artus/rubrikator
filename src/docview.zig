@@ -17,6 +17,7 @@ const math = @import("math.zig");
 const stylem = @import("style.zig");
 const theme = @import("theme.zig");
 const tasks = @import("tasks.zig");
+const lightbox = @import("lightbox.zig");
 const util = @import("util.zig");
 
 const L = w.L;
@@ -93,6 +94,8 @@ pub const DocView = struct {
     down_link: ?u32 = null,
     /// The task checkbox pressed (toggled on release over the same one).
     down_checkbox: ?usize = null,
+    /// Double-clicking a block SVG zooms it over the document (diagrams step with PgUp/PgDn).
+    lb: lightbox.Lightbox = .{},
     /// Checkbox toggles written to the file, for Ctrl+Z / Ctrl+Y.
     undo: tasks.ToggleHistory = .{},
     /// Why the last checkbox write failed (shown in the warning bar until a write succeeds).
@@ -190,6 +193,7 @@ pub const DocView = struct {
         self.res.buildFormats();
         self.pill_fmt = dw.?.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, 12.5);
         if (self.pill_fmt) |pf| pf.setWrapping(d2d.WORD_WRAPPING_NO_WRAP);
+        self.lb.init(dw.?);
         math.setup(dw.?, self.res.mono); // qwire math starts on the first formula
         self.doc_style.reset(dark);
         self.res.setStyle(self.doc_style.computed);
@@ -206,6 +210,7 @@ pub const DocView = struct {
     fn destroy(wd: *lt.Widget) void {
         const self = wd.as(DocView);
         if (instance == self) instance = null;
+        self.lb.deinit();
         self.v.release();
         self.v.arena.deinit();
         if (self.doc) |d| d.deinit();
@@ -284,6 +289,10 @@ pub const DocView = struct {
         const t = ui.theme.scrollbar_size;
         self.vbar.base.arrange(ui, .{ .x = content.right() - t, .y = content.y, .w = t, .h = content.h });
         self.syncBar();
+        if (self.lb.open) {
+            const lk = self.imgs.look(self.lb.img);
+            self.lb.onResize(content.w, content.h, lk.w, lk.h);
+        }
     }
 
     fn syncBar(self: *DocView) void {
@@ -453,6 +462,7 @@ pub const DocView = struct {
         self.down_link = null;
         self.down_checkbox = null;
         self.v.checkbox_hover = null;
+        if (keep_scroll) self.syncLightbox() else self.closeLightbox();
         self.undo.clear();
         self.setHoverLink(null);
         self.sel_a = 0;
@@ -1275,6 +1285,7 @@ pub const DocView = struct {
         const pos = self.posAtPoint(b.pos);
         self.expand_hist.clear();
         self.caret_x = null;
+        if (b.clicks >= 2) if (self.blockSvgAtPoint(b.pos)) |img| return self.openLightbox(img);
         if (b.clicks >= 2) {
             const word = d.wordAt(pos);
             self.setSelection(word.start, word.start + word.len);
@@ -1575,6 +1586,12 @@ pub const DocView = struct {
                 .current = if (self.find_open) self.match_current else null,
             }, r.x, self.scroll - r.y, r.h);
             self.paintPill(rt, r);
+            if (self.lb.open) {
+                const base = rt.getTransform();
+                rt.setTransform(d2d.Matrix3x2F.mul(.translation(r.x, r.y), base));
+                defer rt.setTransform(base);
+                self.lb.paint(rt, &self.res, &self.imgs, self.pill_fmt, r.w, r.h, self.dpi, self.dark);
+            }
         } else {
             self.paintMessage(rt, r, self.error_msg orelse self.message);
         }
@@ -1738,8 +1755,215 @@ pub const DocView = struct {
         return d.taskBlockAt(self.caret_pos);
     }
 
+    // --- the SVG lightbox (inside the document area, in local coordinates)
+
+    pub fn lightboxOpen(self: *const DocView) bool {
+        return self.lb.open;
+    }
+
+    fn blockSvgAtPoint(self: *const DocView, p: lt.gfx.Point) ?u32 {
+        const d = self.doc orelse return null;
+        if (!self.laidOut() or !self.inContent(p)) return null;
+        const r = self.base.contentRect();
+        return self.v.blockSvgAt(d, &self.imgs, p.x - r.x, p.y - r.y + self.scroll);
+    }
+
+    const LbView = struct { w: f32, h: f32, iw: f32, ih: f32 };
+
+    fn lbView(self: *DocView) LbView {
+        const r = self.base.contentRect();
+        const lk = self.imgs.look(self.lb.img);
+        return .{ .w = r.w, .h = r.h, .iw = lk.w, .ih = lk.h };
+    }
+
+    fn lbLocal(self: *const DocView, p: lt.gfx.Point) lt.gfx.Point {
+        const r = self.base.contentRect();
+        return .{ .x = p.x - r.x, .y = p.y - r.y };
+    }
+
+    fn lbHit(self: *DocView, p: lt.gfx.Point) lightbox.Hit {
+        const v = self.lbView();
+        const l = self.lbLocal(p);
+        return self.lb.hitTest(v.w, v.h, v.iw, v.ih, l.x, l.y);
+    }
+
+    pub fn openLightbox(self: *DocView, img: u32) void {
+        const d = self.doc orelse return;
+        if (self.find_open) self.closeFind();
+        self.selecting = false;
+        self.setHoverLink(null);
+        self.setCheckboxHover(null);
+        const r = self.base.contentRect();
+        if (self.lb.openImage(d, &self.imgs, img, r.w, r.h)) {
+            self.vbar.base.setVisible(false);
+            self.updateCursor();
+            self.base.invalidate();
+        }
+    }
+
+    pub fn closeLightbox(self: *DocView) void {
+        if (!self.lb.open) return;
+        self.lb.close();
+        self.vbar.base.setVisible(true);
+        self.updateCursor();
+        self.base.invalidate();
+    }
+
+    fn syncLightbox(self: *DocView) void {
+        if (!self.lb.open) return;
+        const d = self.doc orelse return self.closeLightbox();
+        const r = self.base.contentRect();
+        self.lb.syncDocument(d, &self.imgs, r.w, r.h);
+        if (!self.lb.open) self.closeLightbox();
+    }
+
+    fn lbAction(self: *DocView, b: lightbox.Button) void {
+        const v = self.lbView();
+        switch (b) {
+            .close => return self.closeLightbox(),
+            .prev => _ = self.lb.step(-1, &self.imgs, v.w, v.h),
+            .next => _ = self.lb.step(1, &self.imgs, v.w, v.h),
+            .zoom_in => self.lb.zoomAt(v.w, v.h, v.iw, v.ih, v.w * 0.5, v.h * 0.5, 1.25),
+            .zoom_out => self.lb.zoomAt(v.w, v.h, v.iw, v.ih, v.w * 0.5, v.h * 0.5, 1.0 / 1.25),
+            .zoom_fit => self.lb.resetFit(v.w, v.h, v.iw, v.ih),
+        }
+        self.base.invalidate();
+    }
+
+    fn onLightboxEvent(self: *DocView, ctx: *lt.core.EventContext, e: lt.core.Event) void {
+        switch (e) {
+            .wheel => |wh| {
+                const v = self.lbView();
+                const l = self.lbLocal(wh.pos);
+                if (wh.delta.x != 0) {
+                    self.lb.panBy(v.w, v.h, v.iw, v.ih, -wh.delta.x * 48, 0);
+                } else if (wh.mods.shift) {
+                    self.lb.panBy(v.w, v.h, v.iw, v.ih, wh.delta.y * 48, 0);
+                } else {
+                    self.lb.zoomAt(v.w, v.h, v.iw, v.ih, l.x, l.y, if (wh.delta.y > 0) 1.15 else 1.0 / 1.15);
+                }
+                self.base.invalidate();
+                ctx.handle();
+            },
+            .pointer_move => |m| {
+                self.mouse = m.pos;
+                if (self.lb.dragging) {
+                    const l = self.lbLocal(m.pos);
+                    const dx = l.x - self.lb.drag_x;
+                    const dy = l.y - self.lb.drag_y;
+                    if (dx != 0 or dy != 0) {
+                        self.lb.drag_moved = true;
+                        self.lb.drag_x = l.x;
+                        self.lb.drag_y = l.y;
+                        const v = self.lbView();
+                        self.lb.panBy(v.w, v.h, v.iw, v.ih, dx, dy);
+                        self.base.invalidate();
+                    }
+                } else {
+                    const h: ?lightbox.Button = switch (self.lbHit(m.pos)) {
+                        .button => |b| b,
+                        else => null,
+                    };
+                    if (h != self.lb.hover) {
+                        self.lb.hover = h;
+                        self.base.invalidate();
+                    }
+                }
+                self.updateCursor();
+            },
+            .pointer_leave => if (self.lb.hover != null and self.lb.pressed == null) {
+                self.lb.hover = null;
+                self.base.invalidate();
+            },
+            .pointer_down => |b| {
+                if (b.button != .left) return;
+                ctx.focus(&self.base);
+                ctx.handle();
+                const hit = self.lbHit(b.pos);
+                if (b.clicks >= 2) {
+                    if (hit == .image) {
+                        const v = self.lbView();
+                        const l = self.lbLocal(b.pos);
+                        self.lb.toggleZoomAt(v.w, v.h, v.iw, v.ih, l.x, l.y);
+                        self.base.invalidate();
+                    }
+                    return;
+                }
+                ctx.capture(&self.base);
+                switch (hit) {
+                    .button => |bt| self.lb.pressed = bt,
+                    .hud => {},
+                    .image => {
+                        const l = self.lbLocal(b.pos);
+                        self.lb.dragging = true;
+                        self.lb.drag_moved = false;
+                        self.lb.drag_x = l.x;
+                        self.lb.drag_y = l.y;
+                    },
+                    .backdrop => self.lb.backdrop_down = true,
+                }
+                self.updateCursor();
+                self.base.invalidate();
+            },
+            .pointer_up => |b| {
+                if (b.button != .left) return;
+                ctx.handle();
+                const pressed = self.lb.pressed;
+                const was_backdrop = self.lb.backdrop_down;
+                self.lb.clearInput();
+                const hit = self.lbHit(b.pos);
+                if (pressed) |bt| {
+                    if (hit == .button and hit.button == bt) return self.lbAction(bt);
+                } else if (was_backdrop and hit == .backdrop) return self.closeLightbox();
+                self.updateCursor();
+                self.base.invalidate();
+            },
+            .capture_lost => {
+                self.lb.clearInput();
+                self.base.invalidate();
+            },
+            .key_down => |k| if (self.onLightboxKey(k)) ctx.handle(),
+            else => {},
+        }
+    }
+
+    fn onLightboxKey(self: *DocView, k: lt.platform.KeyEvent) bool {
+        if (k.mods.alt or k.mods.ctrl) return false;
+        const v = self.lbView();
+        const pan_step: f32 = 64;
+        switch (k.key) {
+            .escape => self.closeLightbox(),
+            .plus, .numpad_add => self.lb.zoomAt(v.w, v.h, v.iw, v.ih, v.w * 0.5, v.h * 0.5, 1.25),
+            .minus, .numpad_subtract => self.lb.zoomAt(v.w, v.h, v.iw, v.ih, v.w * 0.5, v.h * 0.5, 1.0 / 1.25),
+            .digit_0, .home => self.lb.resetFit(v.w, v.h, v.iw, v.ih),
+            .digit_1 => self.lb.setNaturalScale(v.w, v.h, v.iw, v.ih),
+            .page_up => _ = self.lb.step(-1, &self.imgs, v.w, v.h),
+            .page_down => _ = self.lb.step(1, &self.imgs, v.w, v.h),
+            .left => if (self.lb.canPanX(v.w, v.iw)) self.lb.panBy(v.w, v.h, v.iw, v.ih, pan_step, 0) else {
+                _ = self.lb.step(-1, &self.imgs, v.w, v.h);
+            },
+            .right => if (self.lb.canPanX(v.w, v.iw)) self.lb.panBy(v.w, v.h, v.iw, v.ih, -pan_step, 0) else {
+                _ = self.lb.step(1, &self.imgs, v.w, v.h);
+            },
+            .up => if (self.lb.canPanY(v.h, v.ih)) self.lb.panBy(v.w, v.h, v.iw, v.ih, 0, pan_step),
+            .down => if (self.lb.canPanY(v.h, v.ih)) self.lb.panBy(v.w, v.h, v.iw, v.ih, 0, -pan_step),
+            .f5 => return false, // the app reloads
+            else => {},
+        }
+        self.base.invalidate();
+        return true;
+    }
+
+    fn lightboxCursor(self: *DocView) lt.platform.Cursor {
+        if (self.lb.hover != null or self.lb.pressed != null) return .hand;
+        if (self.lb.dragging) return .move;
+        const v = self.lbView();
+        if (self.lbHit(self.mouse) == .image and (self.lb.canPanX(v.w, v.iw) or self.lb.canPanY(v.h, v.ih))) return .move;
+        return .arrow;
+    }
+
     fn updateCursor(self: *DocView) void {
-        const c: lt.platform.Cursor = if (self.linkWillNavigate(self.hover_link) or self.v.checkbox_hover != null) .hand else if (self.hover_text) .ibeam else .arrow;
+        const c: lt.platform.Cursor = if (self.lb.open) self.lightboxCursor() else if (self.linkWillNavigate(self.hover_link) or self.v.checkbox_hover != null) .hand else if (self.hover_text) .ibeam else .arrow;
         if (self.base.cursor == c) return;
         self.base.cursor = c;
         if (self.base.ui) |ui| ui.updateCursor();
@@ -1781,6 +2005,7 @@ pub const DocView = struct {
             else => {},
         }
         if (!ctx.isTargetOrBubble()) return;
+        if (self.lb.open) return self.onLightboxEvent(ctx, e);
         switch (e) {
             .wheel => |wh| {
                 if (wh.mods.ctrl) {
