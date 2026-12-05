@@ -95,6 +95,8 @@ pub const App = struct {
     warn_path: [1024]u8 = undefined,
     find_bar: *lt.Widget = undefined,
     sidebar_item: ?*lt.MenuItem = null,
+    /// View > Theme: System, Light, Dark (the one in use is checked).
+    theme_items: [3]?*lt.MenuItem = .{ null, null, null },
     find_box: *lt.TextBox = undefined,
     find_count: *lt.Label = undefined,
     back_button: *lt.Widget = undefined,
@@ -276,9 +278,10 @@ pub const App = struct {
         _ = try fmenu.add(.{ .text = "&Collapse all", .icon = lt.icons.collapse_all, .on_click = .of(App, self, cmdFilesCollapse) });
         try view.addSeparator();
         const theme = try view.addSubmenu("&Theme");
-        _ = try theme.add(.{ .text = "&System", .on_click = .of(App, self, cmdThemeSystem) });
-        _ = try theme.add(.{ .text = "&Light", .on_click = .of(App, self, cmdThemeLight) });
-        _ = try theme.add(.{ .text = "&Dark", .on_click = .of(App, self, cmdThemeDark) });
+        self.theme_items[0] = try theme.add(.{ .text = "&System", .checkable = true, .on_click = .of(App, self, cmdThemeSystem) });
+        self.theme_items[1] = try theme.add(.{ .text = "&Light", .checkable = true, .on_click = .of(App, self, cmdThemeLight) });
+        self.theme_items[2] = try theme.add(.{ .text = "&Dark", .checkable = true, .on_click = .of(App, self, cmdThemeDark) });
+        self.checkTheme(self.ui.theme_mode);
 
         const go = try bar.addMenu("&Go");
         _ = try go.add(.{ .text = "&Back", .shortcut = "Alt+Left", .icon = lt.icons.back, .on_click = .of(App, self, cmdBack) });
@@ -852,14 +855,24 @@ pub const App = struct {
     fn cmdUsage(self: *App, _: *lt.MenuItem) void {
         _ = self.platform.messageBox(self.ui.window, .{ .title = app_name, .text = comptime usageText("\n"), .icon = .info });
     }
+    /// System follows Windows' app mode (lattice also darkens the title bar to match).
+    fn setThemeMode(self: *App, mode: lt.ThemeMode) void {
+        self.ui.setThemeMode(mode);
+        self.checkTheme(mode);
+    }
+    fn checkTheme(self: *App, mode: lt.ThemeMode) void {
+        for (self.theme_items, [_]lt.ThemeMode{ .system, .light, .dark }) |it, m| {
+            if (it) |item| item.checked = m == mode;
+        }
+    }
     fn cmdThemeSystem(self: *App, _: *lt.MenuItem) void {
-        self.ui.setThemeMode(.system);
+        self.setThemeMode(.system);
     }
     fn cmdThemeLight(self: *App, _: *lt.MenuItem) void {
-        self.ui.setThemeMode(.light);
+        self.setThemeMode(.light);
     }
     fn cmdThemeDark(self: *App, _: *lt.MenuItem) void {
-        self.ui.setThemeMode(.dark);
+        self.setThemeMode(.dark);
     }
 };
 
