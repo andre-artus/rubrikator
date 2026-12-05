@@ -183,6 +183,7 @@ pub const App = struct {
 
         self.contents = try contents.Contents.create(gpa);
         self.contents.on_go = .of(App, self, onContentsGo);
+        self.contents.on_filtered = .of(App, self, onContentsFiltered);
         self.file_tree = try filetree.FileTree.create(gpa);
         self.file_tree.on_open = .of(App, self, onFileChosen);
         self.file_tree.on_root = .of(App, self, onFilesRoot);
@@ -312,6 +313,7 @@ pub const App = struct {
         const cmenu = try view.addSubmenu("&Contents");
         _ = try cmenu.add(.{ .text = "&Expand all", .icon = lt.icons.expand_all, .on_click = .of(App, self, cmdContentsExpand) });
         _ = try cmenu.add(.{ .text = "&Collapse all", .icon = lt.icons.collapse_all, .on_click = .of(App, self, cmdContentsCollapse) });
+        _ = try cmenu.add(.{ .text = "&Filter headings…", .icon = lt.icons.filter, .on_click = .of(App, self, cmdFilterHeadings) });
         const fmenu = try view.addSubmenu("&Files");
         _ = try fmenu.add(.{ .text = "&Expand all", .icon = lt.icons.expand_all, .on_click = .of(App, self, cmdFilesExpand) });
         _ = try fmenu.add(.{ .text = "&Collapse all", .icon = lt.icons.collapse_all, .on_click = .of(App, self, cmdFilesCollapse) });
@@ -506,6 +508,15 @@ pub const App = struct {
                     },
                     else => {},
                 };
+                if (in.within(self.contents.filter_box.widget())) switch (k.key) {
+                    .up => return self.contents.moveSelection(-1),
+                    .down => return self.contents.moveSelection(1),
+                    .escape => {
+                        if (!self.contents.clearFilter()) self.ui.setFocus(self.doc.widget());
+                        return;
+                    },
+                    else => {},
+                };
                 if (in.within(self.file_tree.filter_box.widget())) switch (k.key) {
                     .up => return self.file_tree.moveSelection(-1),
                     .down => return self.file_tree.moveSelection(1),
@@ -616,6 +627,10 @@ pub const App = struct {
         self.contents.pinBlock(d.jumped_block, d.scroll);
     }
 
+    fn onContentsFiltered(self: *App, _: *contents.Contents) void {
+        self.trackContents();
+    }
+
     fn onContentsGo(self: *App, c: *contents.Contents) void {
         self.doc.jumpToBlock(c.go_block);
     }
@@ -665,6 +680,11 @@ pub const App = struct {
     }
     fn cmdContentsCollapse(self: *App, _: *lt.MenuItem) void {
         self.contents.collapseAll();
+    }
+    fn cmdFilterHeadings(self: *App, _: *lt.MenuItem) void {
+        if (!self.sidebar_shown) self.showSidebar(true);
+        self.tabs.select(0);
+        self.contents.focusFilter(self.ui);
     }
 
     // ------------------------------------------------------------ files

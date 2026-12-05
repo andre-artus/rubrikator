@@ -2,7 +2,8 @@
 //! top of the view is selected as the document scrolls (without expanding what the user
 //! collapsed); a click goes to a heading and keeps it selected until the view scrolls again
 //! (near the end of a document the jump can't bring it to the top). Expand all / Collapse
-//! all act on the whole tree.
+//! all act on the whole tree. The filter box above it keeps the headings containing its
+//! text, with the headings they're under.
 
 const std = @import("std");
 const lt = @import("lattice");
@@ -12,7 +13,10 @@ const util = @import("util.zig");
 pub const Contents = struct {
     gpa: std.mem.Allocator,
     tree: *lt.TreeView,
+    filter_box: *lt.TextBox,
     empty: *lt.Label,
+    /// The document the tree shows (for filtering it again).
+    doc: ?*const dm.Doc = null,
     root: *lt.Grid,
     /// One node per heading, in document order (`tag` is the block index).
     nodes: std.ArrayList(*lt.TreeNode) = .empty,
@@ -24,22 +28,34 @@ pub const Contents = struct {
     syncing: bool = false,
     /// A heading was chosen (`go_block`).
     on_go: lt.Callback(*Contents) = .none,
+    /// The filter changed the tree (the app selects the current section again).
+    on_filtered: lt.Callback(*Contents) = .none,
     go_block: u32 = 0,
 
     pub fn create(gpa: std.mem.Allocator) !*Contents {
         const self = try gpa.create(Contents);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .tree = undefined, .empty = undefined, .root = undefined };
+        self.* = .{ .gpa = gpa, .tree = undefined, .filter_box = undefined, .empty = undefined, .root = undefined };
+        self.filter_box = try lt.TextBox.create(gpa, .{
+            .placeholder = "Filter headings",
+            .icon = lt.icons.filter,
+            .clearable = true,
+            .on_change = .of(Contents, self, onFilterChange),
+            .on_submit = .of(Contents, self, onFilterSubmit),
+            .layout = .{ .row = 0, .margin = .{ .left = 6, .right = 6, .top = 6, .bottom = 4 } },
+        });
+        errdefer self.filter_box.widget().destroy();
+        try self.filter_box.widget().setAccessibleName("Filter headings");
         self.tree = try lt.TreeView.create(gpa, .{
             .on_select = .of(Contents, self, onSelect),
             .on_activate = .of(Contents, self, onActivate),
-            .layout = .{ .row = 0 },
+            .layout = .{ .row = 1 },
         });
         errdefer self.tree.widget().destroy();
         try self.tree.widget().setAccessibleName("Contents");
-        self.empty = try lt.Label.create(gpa, .{ .text = "No headings", .variant = .muted, .layout = .{ .row = 0, .align_x = .center, .align_y = .center } });
+        self.empty = try lt.Label.create(gpa, .{ .text = "No headings", .variant = .muted, .layout = .{ .row = 1, .align_x = .center, .align_y = .center } });
         errdefer self.empty.widget().destroy();
-        self.root = try lt.Grid.create(gpa, .{ .rows = &.{.fill}, .children = &.{ self.tree.widget(), self.empty.widget() } });
+        self.root = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .fill }, .children = &.{ self.filter_box.widget(), self.tree.widget(), self.empty.widget() } });
         self.tree.widget().setVisible(false);
         return self;
     }
@@ -56,26 +72,44 @@ pub const Contents = struct {
     /// Rebuilds the tree for a (new or reloaded) document; null clears it. Every level
     /// starts expanded, as mdview's flat list showed everything.
     pub fn build(self: *Contents, doc: ?*const dm.Doc) void {
+        // Filtering the same document keeps a heading pinned by a jump.
+        const pinned: ?usize = if (doc != null and doc == self.doc) if (self.pin) |p| self.nodes.items[p].tag else null else null;
+        self.doc = doc;
         self.syncing = true;
         defer self.syncing = false;
         self.tree.clear();
         self.nodes.clearRetainingCapacity();
         self.current = null;
         self.pin = null;
-        if (doc) |d| self.fill(d) catch {};
+        var total: usize = 0;
+        if (doc) |d| total = self.fill(d, self.filter_box.text()) catch 0;
         const any = self.nodes.items.len > 0;
         self.tree.widget().setVisible(any);
+        self.empty.setText(if (total > 0) "No headings match" else "No headings") catch {};
         self.empty.widget().setVisible(!any);
         _ = self.tree.expandAll(null, .{});
+        if (pinned) |b| for (self.nodes.items, 0..) |n, i| if (n.tag == b) {
+            self.pin = i;
+            break;
+        };
     }
 
-    fn fill(self: *Contents, d: *const dm.Doc) !void {
+    const Heading = struct { block: usize, parent: ?usize, keep: bool, text: []u8 };
+
+    /// Adds the headings containing `query` (all of them when it's empty) and those they are
+    /// under. Returns how many headings the document has.
+    fn fill(self: *Contents, d: *const dm.Doc, query: []const u8) !usize {
+        var heads: std.ArrayList(Heading) = .empty;
+        defer {
+            for (heads.items) |h| self.gpa.free(h.text);
+            heads.deinit(self.gpa);
+        }
         // Parents by level: a heading goes under the nearest earlier heading of a lower level.
-        var stack: [7]?*lt.TreeNode = @splat(null);
+        var stack: [7]?usize = @splat(null);
         for (d.blocks.items, 0..) |b, i| {
             if (b.kind != .heading) continue;
             const level: usize = @min(@max(b.level, 1), 6);
-            var parent: ?*lt.TreeNode = null;
+            var parent: ?usize = null;
             var l = level - 1;
             while (l >= 1) : (l -= 1) if (stack[l]) |p| {
                 parent = p;
@@ -84,13 +118,83 @@ pub const Contents = struct {
             var wbuf: [512]u16 = undefined;
             const text16 = std.mem.trim(u16, d.plainText(b, &wbuf), &.{ ' ', 0x2028 });
             var buf: [1024]u8 = undefined;
-            const text = util.utf16ToUtf8Buf(text16, &buf);
-            const node = try self.tree.add(parent, if (text.len > 0) text else "(untitled)");
-            node.tag = i;
-            try self.nodes.append(self.gpa, node);
-            stack[level] = node;
+            const t = util.utf16ToUtf8Buf(text16, &buf);
+            const text = try self.gpa.dupe(u8, if (t.len > 0) t else "(untitled)");
+            heads.append(self.gpa, .{ .block = i, .parent = parent, .keep = query.len == 0, .text = text }) catch |e| {
+                self.gpa.free(text);
+                return e;
+            };
+            stack[level] = heads.items.len - 1;
             for (stack[level + 1 ..]) |*s| s.* = null;
         }
+        if (query.len > 0) for (heads.items) |*h| {
+            if (std.ascii.findIgnoreCase(h.text, query) == null) continue;
+            h.keep = true;
+            var up = h.parent;
+            while (up) |u| : (up = heads.items[u].parent) heads.items[u].keep = true;
+        };
+        var made = try self.gpa.alloc(?*lt.TreeNode, heads.items.len);
+        defer self.gpa.free(made);
+        for (heads.items, 0..) |h, k| {
+            made[k] = null;
+            if (!h.keep) continue;
+            const parent = if (h.parent) |p| made[p] else null;
+            const node = try self.tree.add(parent, h.text);
+            node.tag = h.block;
+            made[k] = node;
+            try self.nodes.append(self.gpa, node);
+        }
+        return heads.items.len;
+    }
+
+    fn onFilterChange(self: *Contents, _: *lt.TextBox) void {
+        self.build(self.doc);
+        if (self.filter_box.text().len == 0) {
+            self.on_filtered.call(self);
+            if (self.tree.selected) |n| self.tree.reveal(n);
+            return;
+        }
+        // The first match, so Enter goes there.
+        if (self.filter_box.text().len > 0) for (self.nodes.items) |n| {
+            if (std.ascii.findIgnoreCase(n.text, self.filter_box.text()) == null) continue;
+            self.syncing = true;
+            defer self.syncing = false;
+            self.tree.select(n);
+            break;
+        };
+    }
+
+    /// Enter in the filter box: goes to the selected heading.
+    fn onFilterSubmit(self: *Contents, _: *lt.TextBox) void {
+        self.go(self.tree);
+    }
+
+    /// Up / Down in the filter box move through the headings shown.
+    pub fn moveSelection(self: *Contents, dir: i32) void {
+        const rows = self.tree.visibleRows();
+        if (rows.len == 0) return;
+        var i: isize = -1;
+        if (self.tree.selected) |sel| for (rows, 0..) |r, k| if (r == sel) {
+            i = @intCast(k);
+            break;
+        };
+        const k = i + dir;
+        if (k < 0 or k >= rows.len) return;
+        self.syncing = true;
+        defer self.syncing = false;
+        self.tree.select(rows[@intCast(k)]);
+    }
+
+    /// Esc in the filter box: clears it. False when it was already empty.
+    pub fn clearFilter(self: *Contents) bool {
+        if (self.filter_box.text().len == 0) return false;
+        self.filter_box.clear();
+        return true;
+    }
+
+    pub fn focusFilter(self: *Contents, ui: *lt.Ui) void {
+        ui.setFocus(self.filter_box.widget());
+        self.filter_box.selectAll();
     }
 
     /// After a jump to `block` (a link, a click here): keeps its heading selected until the
@@ -193,4 +297,27 @@ test "headings nest by level; a skipped level goes under the nearest lower one" 
     try std.testing.expect(roots[0].expanded);
     c.build(null);
     try std.testing.expectEqual(@as(usize, 0), c.nodes.items.len);
+}
+
+test "the filter keeps matching headings and the ones they are under" {
+    const gpa = std.testing.allocator;
+    const d = try dm.parse(gpa, "# Breads\n\n## Rye\n\n## Wheat\n\n# Soups\n\n## Rye soup\n\n# Cakes\n", .github);
+    defer d.deinit();
+    const c = try Contents.create(gpa);
+    defer {
+        c.widget().destroy();
+        c.destroy();
+    }
+    try c.filter_box.setText("rye");
+    c.build(d);
+    const roots = c.tree.childrenOf(null);
+    try std.testing.expectEqual(@as(usize, 2), roots.len);
+    try std.testing.expectEqualStrings("Breads", roots[0].text);
+    try std.testing.expectEqual(@as(usize, 1), roots[0].children.items.len);
+    try std.testing.expectEqualStrings("Rye soup", roots[1].children.items[0].text);
+    try std.testing.expectEqual(@as(usize, 4), c.nodes.items.len);
+    try c.filter_box.setText("nothing like it");
+    c.build(d);
+    try std.testing.expectEqual(@as(usize, 0), c.nodes.items.len);
+    try std.testing.expectEqualStrings("No headings match", c.empty.text());
 }
