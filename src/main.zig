@@ -11,6 +11,7 @@ const util = @import("util.zig");
 const dm = @import("doc.zig");
 const DocView = @import("docview.zig").DocView;
 const warnbar = @import("warnbar.zig");
+const contents = @import("contents.zig");
 
 pub const app_name = "rubrikator";
 
@@ -74,6 +75,9 @@ pub const App = struct {
     tabs: *lt.TabView = undefined,
     doc: *DocView = undefined,
     warn_bar: *warnbar.Bar = undefined,
+    contents: *contents.Contents = undefined,
+    /// The document the contents were built for (rebuilt when it changes).
+    contents_doc: ?*const dm.Doc = null,
     warn_path: [1024]u8 = undefined,
     find_bar: *lt.Widget = undefined,
     find_box: *lt.TextBox = undefined,
@@ -118,14 +122,18 @@ pub const App = struct {
         self.status = try lt.Label.create(gpa, .{ .text = "Open a Markdown file or a folder", .ellipsis = true });
         const status_bar = try lt.StatusBar.create(gpa, .{ .children = &.{self.status.widget()}, .layout = .{ .row = 3, .padding = .{ .left = 12, .right = 12, .top = 3, .bottom = 3 } } });
 
+        self.contents = try contents.Contents.create(gpa);
+        self.contents.on_go = .of(App, self, onContentsGo);
         self.tabs = try lt.TabView.create(gpa, .{ .pages = &.{
-            .{ .title = "Contents", .icon = lt.icons.contents, .content = try placeholder(gpa, "No headings") },
+            .{ .title = "Contents", .icon = lt.icons.contents, .content = self.contents.widget() },
             .{ .title = "Files", .icon = lt.icons.folder, .content = try placeholder(gpa, "No folder open") },
             .{ .title = "Search", .icon = lt.icons.search, .content = try placeholder(gpa, "Search the folder") },
         } });
         self.doc = try DocView.create(self.platform, self.ui.theme.is_dark);
         self.doc.message = welcome_text;
         self.doc.on_change = .of(App, self, onDocChange);
+        self.doc.on_scroll = .of(App, self, onDocScroll);
+        self.doc.on_jump = .of(App, self, onDocJump);
         self.doc.on_first_paint = .of(App, self, onFirstPaint);
         self.doc.on_hover = .of(App, self, onDocHover);
         self.doc.on_history = .of(App, self, onDocHistory);
@@ -224,6 +232,12 @@ pub const App = struct {
         _ = try mode.add(.{ .text = "&Obsidian", .shortcut = "Ctrl+3", .on_click = .of(App, self, cmdObsidian) });
         _ = try view.add(.{ .text = "&Reload", .shortcut = "F5", .icon = lt.icons.refresh, .on_click = .of(App, self, cmdReload) });
         try view.addSeparator();
+        _ = try view.add(.{ .text = "&Expand all", .shortcut = "Ctrl+Shift+Plus", .icon = lt.icons.expand_all, .on_click = .of(App, self, cmdExpandAll) });
+        _ = try view.add(.{ .text = "Co&llapse all", .shortcut = "Ctrl+Shift+Minus", .icon = lt.icons.collapse_all, .on_click = .of(App, self, cmdCollapseAll) });
+        const cmenu = try view.addSubmenu("&Contents");
+        _ = try cmenu.add(.{ .text = "&Expand all", .icon = lt.icons.expand_all, .on_click = .of(App, self, cmdContentsExpand) });
+        _ = try cmenu.add(.{ .text = "&Collapse all", .icon = lt.icons.collapse_all, .on_click = .of(App, self, cmdContentsCollapse) });
+        try view.addSeparator();
         const theme = try view.addSubmenu("&Theme");
         _ = try theme.add(.{ .text = "&System", .on_click = .of(App, self, cmdThemeSystem) });
         _ = try theme.add(.{ .text = "&Light", .on_click = .of(App, self, cmdThemeLight) });
@@ -244,6 +258,9 @@ pub const App = struct {
             try lt.ToolBar.separator(gpa),
             try lt.ToolBar.iconButton(gpa, lt.icons.back, "Back (Alt+Left)", .of(App, self, onBackButton)),
             try lt.ToolBar.iconButton(gpa, lt.icons.forward, "Forward (Alt+Right)", .of(App, self, onForwardButton)),
+            try lt.ToolBar.separator(gpa),
+            try lt.ToolBar.iconButton(gpa, lt.icons.expand_all, "Expand all (Ctrl+Shift+Plus)", .of(App, self, onExpandAllButton)),
+            try lt.ToolBar.iconButton(gpa, lt.icons.collapse_all, "Collapse all (Ctrl+Shift+Minus)", .of(App, self, onCollapseAllButton)),
         } });
         const kids = tb.widget().children.items;
         self.back_button = kids[2];
@@ -336,6 +353,11 @@ pub const App = struct {
 
     fn onDocChange(self: *App, d: *DocView) void {
         self.updateTitle();
+        if (d.doc != self.contents_doc) {
+            self.contents_doc = d.doc;
+            self.contents.build(d.doc);
+        }
+        self.trackContents();
         // The status bar names the document (a link may have opened another one).
         if (d.path_len > 0 and !util.eqlPath(d.docPath(), self.shown_path[0..self.shown_len])) {
             self.shown_len = d.path_len;
@@ -386,6 +408,69 @@ pub const App = struct {
                 }
             },
         }
+    }
+
+    // ------------------------------------------------------------ contents
+
+    fn trackContents(self: *App) void {
+        self.contents.track(self.doc.scroll, self.doc, DocView.blockTop);
+    }
+
+    fn onDocScroll(self: *App, _: *DocView) void {
+        self.trackContents();
+    }
+
+    fn onDocJump(self: *App, d: *DocView) void {
+        self.contents.pinBlock(d.jumped_block, d.scroll);
+    }
+
+    fn onContentsGo(self: *App, c: *contents.Contents) void {
+        self.doc.jumpToBlock(c.go_block);
+    }
+
+    /// The sidebar tab showing: what Expand all / Collapse all act on.
+    const SideTree = enum { contents, files, none };
+
+    fn visibleTree(self: *App) SideTree {
+        if (!self.sidebar_shown) return .contents;
+        return switch (self.tabs.selected) {
+            0 => .contents,
+            1 => .files,
+            else => .none,
+        };
+    }
+
+    fn expandAll(self: *App) void {
+        switch (self.visibleTree()) {
+            .contents => self.contents.expandAll(),
+            .files, .none => {},
+        }
+    }
+
+    fn collapseAll(self: *App) void {
+        switch (self.visibleTree()) {
+            .contents => self.contents.collapseAll(),
+            .files, .none => {},
+        }
+    }
+
+    fn cmdExpandAll(self: *App, _: *lt.MenuItem) void {
+        self.expandAll();
+    }
+    fn cmdCollapseAll(self: *App, _: *lt.MenuItem) void {
+        self.collapseAll();
+    }
+    fn onExpandAllButton(self: *App, _: *lt.Button) void {
+        self.expandAll();
+    }
+    fn onCollapseAllButton(self: *App, _: *lt.Button) void {
+        self.collapseAll();
+    }
+    fn cmdContentsExpand(self: *App, _: *lt.MenuItem) void {
+        self.contents.expandAll();
+    }
+    fn cmdContentsCollapse(self: *App, _: *lt.MenuItem) void {
+        self.contents.collapseAll();
     }
 
     // ------------------------------------------------------------ warnings

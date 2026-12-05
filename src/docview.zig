@@ -266,6 +266,12 @@ pub const DocView = struct {
         return self.base.contentRect().h;
     }
 
+    /// Block `i`'s top in document coordinates, or null before the layout.
+    pub fn blockTop(self: *const DocView, i: usize) ?f32 {
+        if (!self.laidOut() or i >= self.v.items.len) return null;
+        return self.v.items[i].y;
+    }
+
     pub fn lineStep(self: *const DocView) f32 {
         return self.res.size() * theme.line_height;
     }
