@@ -72,6 +72,14 @@ pub const App = struct {
     split: *lt.Splitter = undefined,
     tabs: *lt.TabView = undefined,
     doc: *DocView = undefined,
+    back_button: *lt.Widget = undefined,
+    forward_button: *lt.Widget = undefined,
+    /// What the status bar says when no link is under the pointer (owned copy).
+    status_text: [1024]u8 = undefined,
+    status_len: usize = 0,
+    /// The document the status bar last named.
+    shown_path: [util.max_path]u16 = undefined,
+    shown_len: usize = 0,
     sidebar_shown: bool = true,
     trace: Trace = .{},
     /// When the first frame was drawn (ms since the process started).
@@ -113,12 +121,17 @@ pub const App = struct {
         self.doc.message = welcome_text;
         self.doc.on_change = .of(App, self, onDocChange);
         self.doc.on_first_paint = .of(App, self, onFirstPaint);
+        self.doc.on_hover = .of(App, self, onDocHover);
+        self.doc.on_history = .of(App, self, onDocHistory);
+        self.doc.on_notice = .of(App, self, onDocNotice);
         self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = self.doc.widget(), .position = 260, .min_first = 160, .min_second = 300 });
         self.split.widget().layout.row = 2;
 
         const root = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .auto, .fill, .auto }, .children = &.{ menu.widget(), tools, self.split.widget(), status_bar.widget() } });
         self.ui.setRoot(root.widget());
         self.ui.on_theme_changed = .of(App, self, onThemeChanged);
+        self.ui.on_unhandled_input = .of(App, self, onUnhandledInput);
+        self.onDocHistory(self.doc);
         self.ui.setFocus(self.doc.widget());
         self.trace.mark("ui");
     }
@@ -155,6 +168,10 @@ pub const App = struct {
         _ = try theme.add(.{ .text = "&Light", .on_click = .of(App, self, cmdThemeLight) });
         _ = try theme.add(.{ .text = "&Dark", .on_click = .of(App, self, cmdThemeDark) });
 
+        const go = try bar.addMenu("&Go");
+        _ = try go.add(.{ .text = "&Back", .shortcut = "Alt+Left", .icon = lt.icons.back, .on_click = .of(App, self, cmdBack) });
+        _ = try go.add(.{ .text = "&Forward", .shortcut = "Alt+Right", .icon = lt.icons.forward, .on_click = .of(App, self, cmdForward) });
+
         const help = try bar.addMenu("&Help");
         _ = try help.add(.{ .text = "&Command line…", .icon = lt.icons.help, .on_click = .of(App, self, cmdUsage) });
     }
@@ -163,15 +180,23 @@ pub const App = struct {
         const gpa = self.gpa;
         const tb = try lt.ToolBar.create(gpa, .{ .children = &.{
             try lt.ToolBar.iconButton(gpa, lt.icons.sidebar, "Sidebar (Ctrl+B)", .of(App, self, onSidebarButton)),
+            try lt.ToolBar.separator(gpa),
+            try lt.ToolBar.iconButton(gpa, lt.icons.back, "Back (Alt+Left)", .of(App, self, onBackButton)),
+            try lt.ToolBar.iconButton(gpa, lt.icons.forward, "Forward (Alt+Right)", .of(App, self, onForwardButton)),
         } });
+        const kids = tb.widget().children.items;
+        self.back_button = kids[2];
+        self.forward_button = kids[3];
         return tb.widget();
     }
 
     // ------------------------------------------------------------ status
 
+    /// Sets what the status bar says (a link under the pointer takes its place for a while).
     pub fn setStatus(self: *App, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.status_buf, fmt, args) catch return;
-        self.status.setText(s) catch {};
+        const s = std.fmt.bufPrint(&self.status_text, fmt, args) catch return;
+        self.status_len = s.len;
+        if (self.doc.hover_link == null) self.status.setText(s) catch {};
     }
 
     // ------------------------------------------------------------ sidebar
@@ -240,8 +265,6 @@ pub const App = struct {
     pub fn openFile(self: *App, path: []const u16) void {
         if (self.doc.loadFile(path, false)) {
             self.trace.mark("file");
-            var u8buf: [1024]u8 = undefined;
-            self.setStatus("{s}", .{util.utf16ToUtf8Buf(path, &u8buf)});
         } else {
             var u8buf: [1024]u8 = undefined;
             self.setStatus("Can't read {s}", .{util.utf16ToUtf8Buf(path, &u8buf)});
@@ -250,14 +273,60 @@ pub const App = struct {
 
     // ------------------------------------------------------------ document
 
-    fn onDocChange(self: *App, _: *DocView) void {
+    fn onDocChange(self: *App, d: *DocView) void {
         self.updateTitle();
+        // The status bar names the document (a link may have opened another one).
+        if (d.path_len > 0 and !util.eqlPath(d.docPath(), self.shown_path[0..self.shown_len])) {
+            self.shown_len = d.path_len;
+            @memcpy(self.shown_path[0..d.path_len], d.docPath());
+            var u8buf: [1024]u8 = undefined;
+            self.setStatus("{s}", .{util.utf16ToUtf8Buf(d.docPath(), &u8buf)});
+        }
     }
 
     fn onFirstPaint(self: *App, _: *DocView) void {
         self.trace.mark("drawn");
         self.startup_ms = util.msSinceProcessStart();
         self.updateTitle();
+    }
+
+    fn onDocHover(self: *App, d: *DocView) void {
+        const t = d.hoverText(&self.status_buf);
+        self.status.setText(if (t.len > 0) t else self.status_text[0..self.status_len]) catch {};
+    }
+
+    fn onDocHistory(self: *App, d: *DocView) void {
+        self.back_button.setEnabled(d.canGoBack());
+        self.forward_button.setEnabled(d.canGoForward());
+    }
+
+    fn onDocNotice(self: *App, d: *DocView) void {
+        self.setStatus("{s}", .{d.notice});
+    }
+
+    /// The mouse's back and forward buttons anywhere in the window.
+    fn onUnhandledInput(self: *App, in: lt.Ui.UnhandledInput) void {
+        switch (in.input) {
+            .pointer_down => |b| switch (b.button) {
+                .back => self.doc.navigate(.back),
+                .forward => self.doc.navigate(.forward),
+                else => {},
+            },
+            .key_down => {},
+        }
+    }
+
+    fn cmdBack(self: *App, _: *lt.MenuItem) void {
+        self.doc.navigate(.back);
+    }
+    fn cmdForward(self: *App, _: *lt.MenuItem) void {
+        self.doc.navigate(.forward);
+    }
+    fn onBackButton(self: *App, _: *lt.Button) void {
+        self.doc.navigate(.back);
+    }
+    fn onForwardButton(self: *App, _: *lt.Button) void {
+        self.doc.navigate(.forward);
     }
 
     fn onThemeChanged(self: *App, ui: *lt.Ui) void {

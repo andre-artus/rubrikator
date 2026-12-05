@@ -26,6 +26,13 @@ const gpa = std.heap.smp_allocator;
 var instance: ?*DocView = null;
 
 pub const WatchedFile = struct { path: [:0]u16, mtime: u64 };
+/// A place to go back to: the file and where it was scrolled.
+pub const HistoryEntry = struct { path: []u16, scroll: f32, place: ?view.Place = null };
+/// Finds a file by name under the opened folder (wiki links): fills `buf`, returns the path.
+pub const FindByName = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, name: []const u16, buf: *[util.max_path]u16) ?[:0]const u16,
+};
 
 pub const DocView = struct {
     base: lt.Widget,
@@ -76,12 +83,40 @@ pub const DocView = struct {
     message: []const u8 = "",
     error_msg: ?[]const u8 = null,
 
+    // Links and history.
+    hover_link: ?u32 = null,
+    /// Over the document's text (I-beam cursor).
+    hover_text: bool = false,
+    mouse: lt.gfx.Point = .{},
+    mouse_inside: bool = false,
+    /// The link the left button went down on (followed if it comes up on the same one).
+    down_link: ?u32 = null,
+    /// A footnote reference's preview, drawn near the bottom.
+    pill: ?*d2d.TextLayout = null,
+    pill_fmt: ?*d2d.TextFormat = null,
+    /// A heading to scroll to once the next layout is built (a link's #fragment).
+    anchor: [256]u8 = undefined,
+    anchor_len: usize = 0,
+    back: std.ArrayList(HistoryEntry) = .empty,
+    forward: std.ArrayList(HistoryEntry) = .empty,
+    find_by_name: ?FindByName = null,
+
     /// A document was loaded or reloaded, or its layout changed (title, contents, warnings).
     on_change: lt.Callback(*DocView) = .none,
     /// The scroll position changed (the contents' current section).
     on_scroll: lt.Callback(*DocView) = .none,
     /// The first frame was drawn (startup timing).
     on_first_paint: lt.Callback(*DocView) = .none,
+    /// The link under the pointer changed (`hoverText` says where it goes).
+    on_hover: lt.Callback(*DocView) = .none,
+    /// A link or the contents jumped to block `jumped_block` (the contents pin it).
+    on_jump: lt.Callback(*DocView) = .none,
+    /// The back/forward history changed (toolbar buttons).
+    on_history: lt.Callback(*DocView) = .none,
+    /// A short message for the status bar (`notice`).
+    on_notice: lt.Callback(*DocView) = .none,
+    jumped_block: u32 = 0,
+    notice: []const u8 = "",
 
     const vtable: lt.core.VTable = .{
         .destroy = destroy,
@@ -110,6 +145,8 @@ pub const DocView = struct {
         try self.base.addChild(vbar.widget());
         vbar.on_scroll = .of(DocView, self, onBar);
         self.res.buildFormats();
+        self.pill_fmt = dw.?.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, 12.5);
+        if (self.pill_fmt) |pf| pf.setWrapping(d2d.WORD_WRAPPING_NO_WRAP);
         math.setup(dw.?, self.res.mono); // qwire math starts on the first formula
         self.doc_style.reset(dark);
         self.res.setStyle(self.doc_style.computed);
@@ -136,6 +173,12 @@ pub const DocView = struct {
         self.doc_style.deinit();
         self.clearWatched();
         self.watched.deinit(gpa);
+        if (self.pill) |pl| d2d.release(pl);
+        if (self.pill_fmt) |f| d2d.release(f);
+        for (self.back.items) |e| gpa.free(e.path);
+        for (self.forward.items) |e| gpa.free(e.path);
+        self.back.deinit(gpa);
+        self.forward.deinit(gpa);
         gpa.destroy(self);
     }
 
@@ -224,8 +267,18 @@ pub const DocView = struct {
         if (place) |pl| if (pl.block < self.v.items.len) {
             self.scroll = self.v.items[pl.block].y - pl.off;
         };
+        var anchored: ?usize = null;
+        if (self.anchor_len > 0) {
+            anchored = d.findHeading(self.anchor[0..self.anchor_len]);
+            if (anchored) |i| self.scroll = self.v.items[i].y - theme.margin / 2;
+            self.anchor_len = 0;
+        }
         self.clampScroll();
         self.syncView();
+        if (anchored) |i| {
+            self.jumped_block = @intCast(i);
+            self.on_jump.call(self);
+        }
         self.layout_ms = util.msSince(t0);
         self.last_commit = util.qpc();
         self.on_change.call(self);
@@ -272,6 +325,7 @@ pub const DocView = struct {
         self.scroll = ny;
         self.syncView();
         self.base.invalidate();
+        self.setHoverLink(null);
         self.on_scroll.call(self);
     }
 
@@ -279,10 +333,14 @@ pub const DocView = struct {
         self.scrollTo(self.scroll + dy);
     }
 
-    /// Scrolls so that block `i` is at the top.
-    pub fn scrollToBlock(self: *DocView, i: usize) void {
-        if (!self.laidOut() or i >= self.v.items.len) return;
+    /// Jumps to block `i` (a heading), remembering where the view was.
+    pub fn jumpToBlock(self: *DocView, i: u32) void {
+        if (!self.laidOut()) self.relayout();
+        if (i >= self.v.items.len) return;
+        self.pushHistory();
         self.scrollTo(self.v.items[i].y - theme.margin / 2);
+        self.jumped_block = i;
+        self.on_jump.call(self);
     }
 
     pub fn zoom(self: *DocView, factor: f32) void {
@@ -339,10 +397,16 @@ pub const DocView = struct {
         self.file_utf16 = file_is_utf16;
         self.clearWatched();
         self.loadStylesheets(d);
+        self.checkLinks(d);
         self.imgs.sync(d, resolveImage);
         self.loadMathMacros(d);
-        if (!keep_scroll) self.scroll = 0;
+        if (!keep_scroll) {
+            self.scroll = 0;
+            self.anchor_len = 0;
+        }
         self.laid_w = -1;
+        self.down_link = null;
+        self.setHoverLink(null);
         self.base.invalidate();
         self.on_change.call(self);
         return true;
@@ -582,12 +646,317 @@ pub const DocView = struct {
         const fl = w.GetFullPathNameW(joined[0..n :0], full.len, full, null);
         if (fl == 0 or fl >= full.len) return null;
         full[fl] = 0;
+        // A wiki link that isn't next to the document: a file of that name anywhere under the
+        // opened folder (like Obsidian's vault).
+        if (link.wiki and !util.exists(full[0..fl :0])) if (self.find_by_name) |f| {
+            const name_start = (std.mem.lastIndexOfScalar(u16, full[0..fl], '\\') orelse 0) + 1;
+            var name: [512]u16 = undefined;
+            const nl = @min(fl - name_start, name.len);
+            @memcpy(name[0..nl], full[name_start..][0..nl]);
+            var found_buf: [util.max_path]u16 = undefined;
+            if (f.func(f.ctx, name[0..nl], &found_buf)) |found| {
+                @memcpy(full[0 .. found.len + 1], found[0 .. found.len + 1]);
+                return full[0..found.len :0];
+            }
+        };
         return full[0..fl :0];
     }
 
     fn resolveImage(src: []const u8, buf: *[util.max_path]u16) ?[:0]const u16 {
         const self = instance orelse return null;
         return self.resolveLocal(.{ .target = src }, buf);
+    }
+
+    // ------------------------------------------------------------ links
+
+    /// Marks links whose local file or heading doesn't exist.
+    fn checkLinks(self: *const DocView, d: *dm.Doc) void {
+        for (d.links.items) |*l| {
+            l.broken = switch (l.kind) {
+                .external => false,
+                .footnote => findFootnote(d, l.target) == null,
+                .anchor => l.target.len > 1 and d.findHeading(l.target[1..]) == null,
+                .markdown, .file => blk: {
+                    var full: [util.max_path]u16 = undefined;
+                    const path = self.resolveLocal(l.*, &full) orelse break :blk true;
+                    break :blk !util.exists(path);
+                },
+            };
+        }
+    }
+
+    /// The footnote a "#fn-label" or "#fnref-label" link points at.
+    fn findFootnote(d: *const dm.Doc, target: []const u8) ?dm.Footnote {
+        const label = if (std.mem.startsWith(u8, target, "#fn-")) target[4..] else if (std.mem.startsWith(u8, target, "#fnref-")) target[7..] else return null;
+        for (d.footnotes.items) |f| if (std.mem.eql(u8, f.label, label)) return f;
+        return null;
+    }
+
+    fn fragmentOf(target: []const u8) []const u8 {
+        const hash = std.mem.indexOfScalar(u8, target, '#') orelse return "";
+        return target[hash + 1 ..];
+    }
+
+    fn isWebScheme(target: []const u8) bool {
+        const scheme = dm.schemeOf(target) orelse return false;
+        return std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "mailto");
+    }
+
+    /// The link at a point in the control (local coordinates).
+    fn linkAtPoint(self: *const DocView, p: lt.gfx.Point) ?u32 {
+        const d = self.doc orelse return null;
+        if (!self.laidOut() or !self.inContent(p)) return null;
+        const r = self.base.contentRect();
+        return self.v.linkAt(d, &self.imgs, p.x - r.x, p.y - r.y + self.scroll);
+    }
+
+    /// Clicking the link does something (it isn't broken, and goes somewhere rubrikator can open).
+    fn linkWillNavigate(self: *const DocView, maybe_link: ?u32) bool {
+        const idx = maybe_link orelse return false;
+        const d = self.doc orelse return false;
+        if (idx >= d.links.items.len) return false;
+        const link = d.links.items[idx];
+        if (link.broken) return false;
+        return switch (link.kind) {
+            .anchor => true,
+            .footnote => findFootnote(d, link.target) != null,
+            .external => isWebScheme(link.target),
+            .markdown, .file => true,
+        };
+    }
+
+    pub fn followLink(self: *DocView, index: u32) void {
+        const d = self.doc orelse return;
+        const link = d.links.items[index];
+        if (link.broken) return; // the status bar says why
+        switch (link.kind) {
+            .anchor => {
+                const frag = link.target[@min(1, link.target.len)..];
+                if (frag.len == 0) {
+                    self.pushHistory();
+                    self.scrollTo(0);
+                } else if (d.findHeading(frag)) |i| self.jumpToBlock(@intCast(i));
+            },
+            .footnote => {
+                const note = findFootnote(d, link.target) orelse return;
+                if (std.mem.startsWith(u8, link.target, "#fn-")) {
+                    self.jumpToBlock(note.block);
+                } else if (blk: {
+                    self.v.ensurePos(&self.res, d, &self.imgs, note.ref_pos);
+                    break :blk self.v.rangeTop(d, .{ .start = note.ref_pos, .len = 1 });
+                }) |r| {
+                    self.pushHistory(); // back to the reference
+                    self.scrollTo(r.y - self.viewH() / 3);
+                }
+            },
+            .external => if (isWebScheme(link.target)) {
+                var buf: [4096]u16 = undefined;
+                if (util.utf8ToUtf16z(link.target, &buf)) |u| shellOpen(u);
+            },
+            .markdown, .file => {
+                var full: [util.max_path]u16 = undefined;
+                const path = self.resolveLocal(link, &full) orelse return;
+                if (link.kind == .markdown) {
+                    // Copy the #fragment before loadFile frees the document that owns it.
+                    var frag_buf: [256]u8 = undefined;
+                    const raw_frag = fragmentOf(link.target);
+                    const frag_len = @min(raw_frag.len, frag_buf.len);
+                    @memcpy(frag_buf[0..frag_len], raw_frag[0..frag_len]);
+                    self.pushHistory();
+                    if (self.loadFile(path, false)) self.setAnchor(frag_buf[0..frag_len]);
+                } else if (isRisky(path)) {
+                    const owner = if (self.base.ui) |ui| ui.window else null;
+                    if (self.platform.messageBox(owner, .{ .title = "rubrikator", .text = "This link points to a program or script. Run it?", .buttons = .yes_no, .icon = .warning }) == .yes)
+                        shellOpen(path);
+                } else {
+                    shellOpen(path);
+                }
+            },
+        }
+    }
+
+    pub fn setAnchor(self: *DocView, fragment: []const u8) void {
+        const n = @min(fragment.len, self.anchor.len);
+        @memcpy(self.anchor[0..n], fragment[0..n]);
+        self.anchor_len = n;
+        self.laid_w = -1; // apply it in the next layout
+        self.base.invalidate();
+    }
+
+    fn shellOpen(target: [:0]const u16) void {
+        _ = w.ShellExecuteW(null, L("open"), target, null, null, w.SW_SHOWNORMAL);
+    }
+
+    fn isRisky(path: []const u16) bool {
+        return extIn(path, &.{ ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr", ".lnk", ".hta", ".cpl", ".reg", ".pif", ".jar", ".appref-ms", ".url" });
+    }
+
+    pub fn extIn(path: []const u16, comptime list: []const []const u8) bool {
+        @setEvalBranchQuota(20000);
+        const dot = std.mem.lastIndexOfScalar(u16, path, '.') orelse return false;
+        const slash = std.mem.lastIndexOfScalar(u16, path, '\\') orelse 0;
+        if (dot < slash) return false;
+        const ext = path[dot..];
+        inline for (list) |e| {
+            const want = comptime L(e);
+            if (ext.len == want.len) {
+                var eq = true;
+                for (ext, want) |a, b| {
+                    const la = if (a >= 'A' and a <= 'Z') a + 32 else a;
+                    if (la != b) eq = false;
+                }
+                if (eq) return true;
+            }
+        }
+        return false;
+    }
+
+    fn setHoverLink(self: *DocView, link: ?u32) void {
+        if (link == self.hover_link) return;
+        self.hover_link = link;
+        if (self.pill) |pl| d2d.release(pl);
+        self.pill = null;
+        if (link) |i| if (self.doc) |d| {
+            const l = d.links.items[i];
+            if (l.kind == .footnote and !l.broken) self.pill = self.footnotePill(l);
+        };
+        self.base.invalidate();
+        self.updateCursor();
+        self.on_hover.call(self);
+    }
+
+    /// Where the link under the pointer goes ("" when there is none), for the status bar.
+    pub fn hoverText(self: *const DocView, buf: []u8) []const u8 {
+        const i = self.hover_link orelse return "";
+        const d = self.doc orelse return "";
+        const link = d.links.items[i];
+        const note: []const u8 = if (link.broken) switch (link.kind) {
+            .anchor => "  \u{2014}  heading not found",
+            .footnote => "  \u{2014}  footnote not found",
+            else => "  \u{2014}  file not found",
+        } else switch (link.kind) {
+            .file => "  \u{2014}  opens in its default app",
+            .footnote => if (std.mem.startsWith(u8, link.target, "#fnref-")) "  \u{2014}  back to the reference" else "",
+            else => "",
+        };
+        const t = link.target[0..@min(link.target.len, 900)];
+        return std.fmt.bufPrint(buf, "{s}{s}", .{ t, note }) catch t;
+    }
+
+    /// A footnote reference's preview: the note's first paragraph.
+    fn footnotePill(self: *DocView, link: dm.Link) ?*d2d.TextLayout {
+        const d = self.doc orelse return null;
+        const f = self.pill_fmt orelse return null;
+        if (std.mem.startsWith(u8, link.target, "#fnref-")) return null;
+        const note = findFootnote(d, link.target) orelse return null;
+        if (note.block >= d.blocks.items.len) return null;
+        const max = 240;
+        var buf: [max + 16]u16 = undefined;
+        var n: usize = 0;
+        var num: [12]u8 = undefined;
+        const idx = for (d.footnotes.items, 1..) |x, k| {
+            if (std.mem.eql(u8, x.label, note.label)) break k;
+        } else 0;
+        for (std.fmt.bufPrint(&num, "{d}.  ", .{idx}) catch "") |c| {
+            buf[n] = c;
+            n += 1;
+        }
+        // The note's first paragraph, without its back link; "…" if there is more.
+        var tbuf: [max]u16 = undefined;
+        var text = std.mem.trim(u16, d.plainText(d.blocks.items[note.block], &tbuf), &.{ ' ', 0x2028 });
+        const more = text.len == tbuf.len or (note.block + 1 < d.blocks.items.len and blk: {
+            const next = d.blocks.items[note.block + 1];
+            break :blk next.kind != .hr and !next.first_in_item;
+        });
+        if (std.mem.endsWith(u16, text, &.{0x21A9})) text = std.mem.trimEnd(u16, text[0 .. text.len - 1], &.{' '});
+        const take = @min(text.len, max - n - 1);
+        for (text[0..take]) |c| {
+            buf[n] = if (c == 0x2028) ' ' else c;
+            n += 1;
+        }
+        if (more or take < text.len) {
+            buf[n] = 0x2026;
+            n += 1;
+        }
+        const lay = self.res.dw.createTextLayout(buf[0..n], f, @max(120, @min(560, self.viewW() - 44))) orelse return null;
+        lay.setWrapping(d2d.WORD_WRAPPING_WRAP);
+        return lay;
+    }
+
+    fn paintPill(self: *DocView, rt: *d2d.RenderTarget, area: lt.gfx.Rect) void {
+        const lay = self.pill orelse return;
+        const m = lay.metrics();
+        const pad_x: f32 = 10;
+        const pad_y: f32 = 4;
+        const pw = @min(m.width + 2 * pad_x, @max(80, area.w - 24));
+        const ph = m.height + 2 * pad_y;
+        var x: f32 = area.x + 8;
+        const y = area.bottom() - ph - 8;
+        if (self.mouse.y > y - 16 and self.mouse.x < x + pw + 16) x = @max(area.x + 8, area.right() - pw - 8 - 18);
+        const r: d2d.RectF = .{ .left = x, .top = y, .right = x + pw, .bottom = y + ph };
+        rt.fillRoundedRect(r, 4, self.res.brush(.code_bg));
+        rt.drawRoundedRect(r, 4, self.res.brush(.rule), 1);
+        rt.pushClip(.{ .left = x + pad_x, .top = y, .right = x + pw - pad_x, .bottom = y + ph });
+        rt.drawText(x + pad_x, y + pad_y, lay, self.res.brush(.muted));
+        rt.popClip();
+    }
+
+    // ------------------------------------------------------------ history
+
+    fn currentPlace(self: *const DocView) ?view.Place {
+        if (self.laidOut()) return self.v.placeAt(self.scroll);
+        return self.keep_place;
+    }
+
+    /// Remembers where the view is, before a jump.
+    pub fn pushHistory(self: *DocView) void {
+        if (self.path_len == 0) return;
+        const p = gpa.dupe(u16, self.docPath()) catch return;
+        self.back.append(gpa, .{ .path = p, .scroll = self.scroll, .place = self.currentPlace() }) catch return gpa.free(p);
+        for (self.forward.items) |e| gpa.free(e.path);
+        self.forward.clearRetainingCapacity();
+        self.on_history.call(self);
+    }
+
+    pub fn canGoBack(self: *const DocView) bool {
+        return self.back.items.len > 0;
+    }
+    pub fn canGoForward(self: *const DocView) bool {
+        return self.forward.items.len > 0;
+    }
+
+    /// Goes back or forward to exactly where the view was.
+    pub fn navigate(self: *DocView, dir: enum { back, forward }) void {
+        const from = if (dir == .back) &self.back else &self.forward;
+        const to = if (dir == .back) &self.forward else &self.back;
+        const e = from.pop() orelse return;
+        defer gpa.free(e.path);
+        if (self.path_len > 0) {
+            if (gpa.dupe(u16, self.docPath())) |p| {
+                to.append(gpa, .{ .path = p, .scroll = self.scroll, .place = self.currentPlace() }) catch gpa.free(p);
+            } else |_| {}
+        }
+        self.anchor_len = 0;
+        if (std.mem.eql(u16, e.path, self.docPath())) {
+            if (self.laidOut()) {
+                self.scroll = if (e.place) |pl|
+                    (if (pl.block < self.v.items.len) self.v.items[pl.block].y - pl.off else e.scroll)
+                else
+                    e.scroll;
+                self.clampScroll();
+                self.syncView();
+                self.on_scroll.call(self);
+            } else {
+                self.keep_place = e.place;
+                self.scroll = e.scroll;
+            }
+            self.base.invalidate();
+        } else if (self.loadFile(e.path, false)) {
+            // Restored when the next layout is built (clamping now would zero it).
+            self.keep_place = e.place;
+            self.scroll = e.scroll;
+        }
+        self.on_history.call(self);
     }
 
     // ------------------------------------------------------------ images
@@ -651,6 +1020,7 @@ pub const DocView = struct {
         if (self.doc) |d| {
             self.imgs.realize(rt);
             self.v.paint(rt, &self.res, d, &self.imgs, .{ .dpi = self.dpi }, r.x, self.scroll - r.y, r.h);
+            self.paintPill(rt, r);
         } else {
             self.paintMessage(rt, r, self.error_msg orelse self.message);
         }
@@ -673,6 +1043,36 @@ pub const DocView = struct {
 
     // ------------------------------------------------------------ input
 
+    /// Over the document (not the scroll bar).
+    fn inContent(self: *const DocView, p: lt.gfx.Point) bool {
+        if (self.doc == null) return false;
+        const r = self.base.contentRect();
+        if (self.vbar.needed() and p.x >= self.vbar.base.bounds.x) return false;
+        return p.x >= r.x and p.y >= r.y and p.x < r.right() and p.y < r.bottom();
+    }
+
+    fn updateCursor(self: *DocView) void {
+        const c: lt.platform.Cursor = if (self.linkWillNavigate(self.hover_link)) .hand else if (self.hover_text) .ibeam else .arrow;
+        if (self.base.cursor == c) return;
+        self.base.cursor = c;
+        if (self.base.ui) |ui| ui.updateCursor();
+    }
+
+    fn textPosAtPoint(self: *const DocView, p: lt.gfx.Point) ?u32 {
+        const d = self.doc orelse return null;
+        if (!self.laidOut() or !self.inContent(p)) return null;
+        const r = self.base.contentRect();
+        return self.v.textPosAt(d, p.x - r.x, p.y - r.y + self.scroll);
+    }
+
+    fn onMove(self: *DocView, p: lt.gfx.Point) void {
+        self.mouse = p;
+        self.mouse_inside = true;
+        self.hover_text = self.textPosAtPoint(p) != null;
+        self.setHoverLink(self.linkAtPoint(p));
+        self.updateCursor();
+    }
+
     fn event(wd: *lt.Widget, ctx: *lt.core.EventContext, e: lt.core.Event) void {
         const self = wd.as(DocView);
         switch (e) {
@@ -689,9 +1089,36 @@ pub const DocView = struct {
                 }
                 ctx.handle();
             },
-            .pointer_down => |b| {
-                if (b.button == .left) ctx.focus(wd);
+            .pointer_move => |m| self.onMove(m.pos),
+            .pointer_leave => {
+                self.mouse_inside = false;
+                self.hover_text = false;
+                self.setHoverLink(null);
             },
+            .pointer_down => |b| switch (b.button) {
+                .left => {
+                    ctx.focus(wd);
+                    self.down_link = self.linkAtPoint(b.pos);
+                    ctx.capture(wd);
+                    ctx.handle();
+                },
+                .back => {
+                    self.navigate(.back);
+                    ctx.handle();
+                },
+                .forward => {
+                    self.navigate(.forward);
+                    ctx.handle();
+                },
+                else => {},
+            },
+            .pointer_up => |b| if (b.button == .left) {
+                const dl = self.down_link;
+                self.down_link = null;
+                if (dl) |l| if (self.linkAtPoint(b.pos) == l and self.linkWillNavigate(l)) self.followLink(l);
+                ctx.handle();
+            },
+            .capture_lost => self.down_link = null,
             .key_down => |k| if (self.onKey(k)) ctx.handle(),
             else => {},
         }
@@ -716,6 +1143,7 @@ pub const DocView = struct {
             .space => self.scrollBy(if (k.mods.shift) -page else page),
             .home => self.scrollTo(0),
             .end => self.scrollTo(self.v.height),
+            .backspace => self.navigate(.back),
             else => return false,
         }
         return true;
