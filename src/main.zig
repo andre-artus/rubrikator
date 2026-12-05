@@ -186,6 +186,7 @@ pub const App = struct {
         self.ui.setRoot(root.widget());
         self.ui.on_theme_changed = .of(App, self, onThemeChanged);
         self.ui.on_unhandled_input = .of(App, self, onUnhandledInput);
+        self.ui.on_files_dropped = .of(App, self, onFilesDropped);
         self.onDocHistory(self.doc);
         self.recentList().rebuild();
         self.updateWelcome();
@@ -476,6 +477,20 @@ pub const App = struct {
                 }
             },
         }
+    }
+
+    /// Files dropped from Explorer: the first folder or Markdown file among them opens.
+    fn onFilesDropped(self: *App, drop: lt.FileDrop) void {
+        for (drop.paths) |p| {
+            var buf: [util.max_path]u16 = undefined;
+            const full = util.fullPath(p, &buf) orelse continue;
+            if (util.isFolder(full)) return self.openFolder(full);
+            const dot = std.mem.lastIndexOfScalar(u8, p, '.') orelse continue;
+            if (std.mem.indexOfScalar(u8, p[dot..], '\\') != null or !dm.isMarkdownExt(p[dot..])) continue;
+            if (self.doc.doc != null) self.doc.pushHistory();
+            return self.openFile(full);
+        }
+        self.setStatus("Not a Markdown file: " ++ app_name ++ " opens folders and .md, .markdown, .mdown, .mkd, .mkdn, .mdwn, .mdx and .txt files", .{});
     }
 
     // ------------------------------------------------------------ recent
