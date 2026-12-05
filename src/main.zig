@@ -10,6 +10,7 @@ const w = @import("win32.zig");
 const util = @import("util.zig");
 const dm = @import("doc.zig");
 const DocView = @import("docview.zig").DocView;
+const warnbar = @import("warnbar.zig");
 
 pub const app_name = "rubrikator";
 
@@ -72,6 +73,8 @@ pub const App = struct {
     split: *lt.Splitter = undefined,
     tabs: *lt.TabView = undefined,
     doc: *DocView = undefined,
+    warn_bar: *warnbar.Bar = undefined,
+    warn_path: [1024]u8 = undefined,
     find_bar: *lt.Widget = undefined,
     find_box: *lt.TextBox = undefined,
     find_count: *lt.Label = undefined,
@@ -128,9 +131,15 @@ pub const App = struct {
         self.doc.on_history = .of(App, self, onDocHistory);
         self.doc.on_notice = .of(App, self, onDocNotice);
         self.doc.on_find = .of(App, self, onDocFind);
+        self.doc.on_warnings = .of(App, self, onDocWarnings);
+        self.warn_bar = try warnbar.Bar.create(gpa);
+        self.warn_bar.ui = self.ui;
+        self.warn_bar.on_jump = .of(App, self, onWarningJump);
+        self.warn_bar.on_copied = .of(App, self, onWarningsCopied);
+        self.warn_bar.widget().layout.row = 0;
         self.find_bar = try self.buildFindBar();
-        self.doc.widget().layout.row = 1;
-        const doc_pane = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .fill }, .children = &.{ self.find_bar, self.doc.widget() } });
+        self.doc.widget().layout.row = 2;
+        const doc_pane = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .auto, .fill }, .children = &.{ self.warn_bar.widget(), self.find_bar, self.doc.widget() } });
         self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = doc_pane.widget(), .position = 260, .min_first = 160, .min_second = 300 });
         self.split.widget().layout.row = 2;
 
@@ -168,7 +177,7 @@ pub const App = struct {
             .columns = &.{ .fill, .auto, .auto, .auto, .auto },
             .column_spacing = 6,
             .children = &.{ self.find_box.widget(), self.find_count.widget(), prev, next, close },
-            .layout = .{ .row = 0, .padding = .{ .left = 8, .right = 8, .top = 4, .bottom = 4 } },
+            .layout = .{ .row = 1, .padding = .{ .left = 8, .right = 8, .top = 4, .bottom = 4 } },
         });
         bar.widget().setVisible(false);
         return bar.widget();
@@ -362,16 +371,36 @@ pub const App = struct {
             .pointer_down => |b| switch (b.button) {
                 .back => self.doc.navigate(.back),
                 .forward => self.doc.navigate(.forward),
+                // Right-click on a warning row copies it.
+                .right => if (in.within(self.warn_bar.rows.widget())) {
+                    if (self.warn_bar.rows.itemAt(b.pos)) |i| self.warn_bar.copyRow(i);
+                },
                 else => {},
             },
             .key_down => |k| {
                 if (k.key == .escape and in.within(self.find_bar)) return self.closeFind();
+                if (k.key == .escape and self.warn_bar.close()) return;
                 // Esc with nothing left to close or clear closes the window (as in mdview).
                 if (k.key == .escape and !(k.mods.ctrl or k.mods.alt or k.mods.shift) and in.within(self.doc.widget())) {
                     if (self.ui.window) |win| win.close();
                 }
             },
         }
+    }
+
+    // ------------------------------------------------------------ warnings
+
+    fn onDocWarnings(self: *App, d: *DocView) void {
+        const path = util.utf16ToUtf8Buf(d.docPath(), &self.warn_path);
+        self.warn_bar.refresh(d.warningList(), path, self.ui.theme.is_dark);
+    }
+
+    fn onWarningJump(self: *App, bar: *warnbar.Bar) void {
+        self.doc.jumpToBlock(bar.jump_block);
+    }
+
+    fn onWarningsCopied(self: *App, msg: []const u8) void {
+        self.setStatus("{s}", .{msg});
     }
 
     // ------------------------------------------------------------ find
@@ -432,6 +461,7 @@ pub const App = struct {
     }
 
     fn cmdCopy(self: *App, _: *lt.MenuItem) void {
+        if (self.ui.focused) |f| if (self.warn_bar.widget().isAncestorOrSelf(f)) return self.warn_bar.copySelectedOrAll();
         _ = self.doc.copySelection();
     }
     fn cmdSelectAll(self: *App, _: *lt.MenuItem) void {
@@ -462,6 +492,7 @@ pub const App = struct {
 
     fn onThemeChanged(self: *App, ui: *lt.Ui) void {
         self.doc.setDark(ui.theme.is_dark);
+        self.onDocWarnings(self.doc);
     }
 
     /// "name — rubrikator · mode · timings" (with --trace: the startup marks and paint time).

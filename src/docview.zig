@@ -18,6 +18,7 @@ const stylem = @import("style.zig");
 const theme = @import("theme.zig");
 const tasks = @import("tasks.zig");
 const lightbox = @import("lightbox.zig");
+const warnings = @import("warnings.zig");
 const util = @import("util.zig");
 
 const L = w.L;
@@ -101,6 +102,10 @@ pub const DocView = struct {
     /// Why the last checkbox write failed (shown in the warning bar until a write succeeds).
     persist_warn: [160]u8 = undefined,
     persist_warn_len: usize = 0,
+    /// Everything the renderer couldn't do as written (the warning bar lists it).
+    warns: warnings.List = .init(gpa),
+    warns_sig: u64 = 0,
+    warns_posted: bool = false,
     /// A footnote reference's preview, drawn near the bottom.
     pill: ?*d2d.TextLayout = null,
     pill_fmt: ?*d2d.TextFormat = null,
@@ -215,6 +220,7 @@ pub const DocView = struct {
         self.v.arena.deinit();
         if (self.doc) |d| d.deinit();
         self.imgs.deinit();
+        self.warns.deinit();
         self.res.releaseBrushes();
         self.res.releaseFormats();
         d2d.release(self.res.dw);
@@ -479,6 +485,7 @@ pub const DocView = struct {
             self.hideCaret();
         }
         self.base.invalidate();
+        self.refreshWarnings();
         self.on_change.call(self);
         return true;
     }
@@ -501,6 +508,9 @@ pub const DocView = struct {
         self.laid_w = -1;
         self.syncBar();
         self.base.invalidate();
+        self.persist_warn_len = 0;
+        self.bad_utf8 = null;
+        self.refreshWarnings();
         self.on_change.call(self);
     }
 
@@ -1596,6 +1606,7 @@ pub const DocView = struct {
             self.paintMessage(rt, r, self.error_msg orelse self.message);
         }
         self.paint_ms = util.msSince(t_paint);
+        self.checkWarningsAfterPaint();
         if (!self.painted) {
             self.painted = true;
             self.on_first_paint.call(self);
@@ -1629,6 +1640,63 @@ pub const DocView = struct {
         return self.persist_warn[0..self.persist_warn_len];
     }
 
+    /// The warnings now (valid until the next `on_warnings`).
+    pub fn warningList(self: *const DocView) *const warnings.List {
+        return &self.warns;
+    }
+
+    /// Rebuilds the warnings; true if they changed.
+    fn collectWarnings(self: *DocView) bool {
+        const wl = &self.warns;
+        wl.clear();
+        if (self.bad_utf8) |bad| {
+            var msg: [256]u8 = undefined;
+            const s = std.fmt.bufPrint(&msg, "This file isn't valid UTF-8. The first bad byte is on line {d}, so some characters show as \u{FFFD}. Re-save it as UTF-8 to fix this.", .{bad.line}) catch "This file isn't valid UTF-8.";
+            wl.add(.{ .source = .utf8, .kind = .syntax, .origin = "UTF-8", .message = s });
+        }
+        if (self.persist_warn_len > 0)
+            wl.add(.{ .source = .file, .kind = .unsupported, .origin = "file", .message = self.persistWarning() });
+        if (self.doc) |d| {
+            math.collectWarnings(wl);
+            for (d.diagnostics.items) |md| wl.add(.{
+                .source = .markdown,
+                .kind = .syntax,
+                .origin = "markdown",
+                .location = .{ .line = md.line, .column = md.column },
+                .message = md.message,
+            });
+            self.imgs.collectWarnings(d, wl);
+            self.doc_style.collectWarnings(wl);
+            self.res.collectWarnings(wl);
+        }
+        const sig = wl.signature();
+        if (sig == self.warns_sig) return false;
+        self.warns_sig = sig;
+        return true;
+    }
+
+    /// Rebuilds the warnings and tells the app if they changed.
+    pub fn refreshWarnings(self: *DocView) void {
+        if (self.collectWarnings()) self.on_warnings.call(self);
+    }
+
+    /// After a frame: math, SVG and font problems show up as blocks are laid out and drawn.
+    /// The app is told after the frame, not while it is painted.
+    fn checkWarningsAfterPaint(self: *DocView) void {
+        if (self.warns_posted or !self.collectWarnings()) return;
+        self.warns_posted = true;
+        self.platform.postToUi(.{ .ctx = self, .func = onWarningsTask }) catch {
+            self.warns_posted = false;
+        };
+    }
+
+    fn onWarningsTask(p: ?*anyopaque) void {
+        const self = instance orelse return;
+        if (@as(*DocView, @ptrCast(@alignCast(p.?))) != self) return;
+        self.warns_posted = false;
+        self.on_warnings.call(self);
+    }
+
     fn setNotice(self: *DocView, msg: []const u8) void {
         self.notice = msg;
         self.on_notice.call(self);
@@ -1639,14 +1707,14 @@ pub const DocView = struct {
         @memcpy(self.persist_warn[0..n], msg[0..n]);
         self.persist_warn_len = n;
         self.base.invalidate();
-        self.on_warnings.call(self);
+        self.refreshWarnings();
         self.setNotice(self.persistWarning());
     }
 
     fn clearPersistWarning(self: *DocView) void {
         if (self.persist_warn_len == 0) return;
         self.persist_warn_len = 0;
-        self.on_warnings.call(self);
+        self.refreshWarnings();
     }
 
     fn checkboxAtPoint(self: *const DocView, p: lt.gfx.Point) ?usize {
