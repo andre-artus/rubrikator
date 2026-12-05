@@ -8,7 +8,7 @@ const w = @import("win32.zig");
 const util = @import("util.zig");
 const mru = @import("mru.zig");
 
-pub const settings_key = w.L("Software\\rubrikator");
+const settings_key = @import("settings.zig").key;
 const folders_value = w.L("RecentFolders");
 const files_value = w.L("RecentFiles");
 

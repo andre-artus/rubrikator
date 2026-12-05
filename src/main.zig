@@ -17,6 +17,7 @@ const filetree = @import("filetree.zig");
 const searchpanel = @import("searchpanel.zig");
 const recent = @import("recent.zig");
 const shell = @import("shell.zig");
+const settings = @import("settings.zig");
 
 pub const app_name = "rubrikator";
 
@@ -101,6 +102,8 @@ pub const App = struct {
     file_tree: *filetree.FileTree = undefined,
     search_panel: *searchpanel.SearchPanel = undefined,
     recent: ?*recent.Recent = null,
+    /// Loaded at start, saved when the window closes.
+    saved: settings.Settings = .{},
     recent_button: *lt.Widget = undefined,
     /// Live reload: the Files folder (with its subfolders), and the document's folder when
     /// it isn't inside that one.
@@ -150,6 +153,8 @@ pub const App = struct {
 
     pub fn build(self: *App, theme_mode: lt.ThemeMode) !void {
         const gpa = self.gpa;
+        self.saved = .load();
+        self.sidebar_shown = self.saved.sidebar;
         self.recent = try recent.Recent.create(gpa, welcome_text);
         self.recentList().on_open = .of(App, self, onRecentOpen);
         self.ui = try lt.Ui.create(gpa, self.platform, .{
@@ -207,6 +212,9 @@ pub const App = struct {
         self.ui.on_theme_changed = .of(App, self, onThemeChanged);
         self.ui.on_unhandled_input = .of(App, self, onUnhandledInput);
         self.ui.on_files_dropped = .of(App, self, onFilesDropped);
+        self.ui.on_close_requested = .of(App, self, onCloseRequested);
+        self.showSidebar(self.saved.sidebar);
+        self.tabs.select(self.saved.tab);
         self.onDocHistory(self.doc);
         self.recentList().rebuild();
         self.updateWelcome();
@@ -501,6 +509,25 @@ pub const App = struct {
                 }
             },
         }
+    }
+
+    /// With no file or folder on the command line: the folder open when rubrikator last
+    /// closed, if it's still there (else the welcome screen).
+    pub fn openLastFolder(self: *App) void {
+        const dir = self.saved.lastFolder();
+        if (dir.len == 0) return;
+        var buf: [util.max_path]u16 = undefined;
+        @memcpy(buf[0..dir.len], dir);
+        buf[dir.len] = 0;
+        const z = buf[0..dir.len :0];
+        if (util.isFolder(z)) self.openFolder(z);
+    }
+
+    fn onCloseRequested(self: *App, _: *bool) void {
+        self.saved.sidebar = self.sidebar_shown;
+        self.saved.tab = @intCast(@min(self.tabs.selected, 2));
+        self.saved.setFolder(self.file_tree.folder());
+        self.saved.save();
     }
 
     /// Files dropped from Explorer: the first folder or Markdown file among them opens.
@@ -1026,7 +1053,7 @@ pub fn main(init: std.process.Init) !void {
     try app.build(args.theme orelse .system);
     defer app.ui.destroy();
 
-    if (args.path) |p| app.openPath(p);
+    if (args.path) |p| app.openPath(p) else app.openLastFolder();
     app.timed_start = app.doc.doc != null;
     app.updateTitle();
     app.ui.show();
