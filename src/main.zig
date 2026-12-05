@@ -187,6 +187,9 @@ pub const App = struct {
         _ = try file.add(.{ .text = "&Close", .shortcut = "Ctrl+F4", .icon = lt.icons.close, .on_click = .of(App, self, cmdExit) });
 
         const edit = try bar.addMenu("&Edit");
+        _ = try edit.add(.{ .text = "&Undo checkbox", .shortcut = "Ctrl+Z", .icon = lt.icons.undo, .on_click = .of(App, self, cmdUndo) });
+        _ = try edit.add(.{ .text = "&Redo checkbox", .shortcut = "Ctrl+Y", .icon = lt.icons.redo, .on_click = .of(App, self, cmdRedo) });
+        try edit.addSeparator();
         _ = try edit.add(.{ .text = "&Copy", .shortcut = "Ctrl+C", .icon = lt.icons.copy, .on_click = .of(App, self, cmdCopy) });
         try edit.addSeparator();
         _ = try edit.add(.{ .text = "&Find…", .shortcut = "Ctrl+F", .icon = lt.icons.search, .on_click = .of(App, self, cmdFind) });
@@ -419,6 +422,13 @@ pub const App = struct {
     }
     fn cmdFindPrev(self: *App, _: *lt.MenuItem) void {
         if (self.doc.find_open and self.doc.find_len > 0) self.doc.findStep(-1) else self.openFind();
+    }
+
+    fn cmdUndo(self: *App, _: *lt.MenuItem) void {
+        self.doc.stepUndo(false);
+    }
+    fn cmdRedo(self: *App, _: *lt.MenuItem) void {
+        self.doc.stepUndo(true);
     }
 
     fn cmdCopy(self: *App, _: *lt.MenuItem) void {

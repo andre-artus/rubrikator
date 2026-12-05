@@ -91,6 +91,13 @@ pub const DocView = struct {
     mouse_inside: bool = false,
     /// The link the left button went down on (followed if it comes up on the same one).
     down_link: ?u32 = null,
+    /// The task checkbox pressed (toggled on release over the same one).
+    down_checkbox: ?usize = null,
+    /// Checkbox toggles written to the file, for Ctrl+Z / Ctrl+Y.
+    undo: tasks.ToggleHistory = .{},
+    /// Why the last checkbox write failed (shown in the warning bar until a write succeeds).
+    persist_warn: [160]u8 = undefined,
+    persist_warn_len: usize = 0,
     /// A footnote reference's preview, drawn near the bottom.
     pill: ?*d2d.TextLayout = null,
     pill_fmt: ?*d2d.TextFormat = null,
@@ -151,6 +158,8 @@ pub const DocView = struct {
     on_find: lt.Callback(*DocView) = .none,
     jumped_block: u32 = 0,
     notice: []const u8 = "",
+    /// The warnings changed (`persistWarning`, the document's own warnings).
+    on_warnings: lt.Callback(*DocView) = .none,
 
     const vtable: lt.core.VTable = .{
         .destroy = destroy,
@@ -442,6 +451,9 @@ pub const DocView = struct {
         }
         self.laid_w = -1;
         self.down_link = null;
+        self.down_checkbox = null;
+        self.v.checkbox_hover = null;
+        self.undo.clear();
         self.setHoverLink(null);
         self.sel_a = 0;
         self.sel_b = 0;
@@ -1593,8 +1605,141 @@ pub const DocView = struct {
         return p.x >= r.x and p.y >= r.y and p.x < r.right() and p.y < r.bottom();
     }
 
+    // --- task checkboxes: written straight to the file, one byte, with undo
+
+    /// The checkbox write error, or "" (the warning bar shows it).
+    pub fn persistWarning(self: *const DocView) []const u8 {
+        return self.persist_warn[0..self.persist_warn_len];
+    }
+
+    fn setNotice(self: *DocView, msg: []const u8) void {
+        self.notice = msg;
+        self.on_notice.call(self);
+    }
+
+    fn setPersistWarning(self: *DocView, msg: []const u8) void {
+        const n = @min(msg.len, self.persist_warn.len);
+        @memcpy(self.persist_warn[0..n], msg[0..n]);
+        self.persist_warn_len = n;
+        self.base.invalidate();
+        self.on_warnings.call(self);
+        self.setNotice(self.persistWarning());
+    }
+
+    fn clearPersistWarning(self: *DocView) void {
+        if (self.persist_warn_len == 0) return;
+        self.persist_warn_len = 0;
+        self.on_warnings.call(self);
+    }
+
+    fn checkboxAtPoint(self: *const DocView, p: lt.gfx.Point) ?usize {
+        const d = self.doc orelse return null;
+        if (!self.laidOut() or !self.inContent(p)) return null;
+        const r = self.base.contentRect();
+        return self.v.checkboxAt(&self.res, d, p.x - r.x, p.y - r.y + self.scroll);
+    }
+
+    fn setCheckboxHover(self: *DocView, ch: ?usize) void {
+        if (ch == self.v.checkbox_hover) return;
+        self.v.checkbox_hover = ch;
+        self.base.invalidate();
+    }
+
+    /// Scrolls block `bi` into view if it's off screen (after an undo far away).
+    fn revealBlockIfOffscreen(self: *DocView, bi: usize) void {
+        const d = self.doc orelse return;
+        if (bi >= self.v.items.len) return;
+        self.v.ensureItem(&self.res, d, &self.imgs, bi);
+        const it = self.v.items[bi];
+        const view_h = self.base.contentRect().h;
+        const pad: f32 = 12;
+        if (it.y < self.scroll + pad) {
+            self.scrollTo(it.y - pad);
+        } else if (it.y + @min(it.h, self.lineStep()) > self.scroll + view_h - pad) {
+            self.scrollTo(it.y - @min(48, view_h / 4));
+        }
+    }
+
+    fn finishCheckboxPatch(self: *DocView, block_idx: usize, new_checked: bool, outcome: tasks.PatchOutcome) ?tasks.PatchOutcome {
+        switch (outcome) {
+            .ok => |ok| {
+                const d = self.doc.?;
+                d.blocks.items[block_idx].marker.task.checked = new_checked;
+                self.file_time = ok.new_mtime;
+                self.clearPersistWarning();
+                self.revealBlockIfOffscreen(block_idx);
+                self.base.invalidate();
+                return outcome;
+            },
+            .changed_on_disk => {
+                self.reload();
+                self.setPersistWarning(outcome.errorMessage());
+                return null;
+            },
+            .read_only, .permission_denied, .locked, .not_found, .io_error => {
+                self.setPersistWarning(outcome.errorMessage());
+                return null;
+            },
+        }
+    }
+
+    /// Ticks or unticks the task in block `block_idx`, in the file (one byte: ' ' ↔ 'x').
+    pub fn toggleCheckbox(self: *DocView, block_idx: usize) void {
+        const d = self.doc orelse return;
+        if (block_idx >= d.blocks.items.len or self.path_len == 0) return;
+        const blk = &d.blocks.items[block_idx];
+        if (blk.marker != .task) return;
+        if (self.file_utf16) return self.setPersistWarning("Cannot toggle checkbox in a UTF-16 file; re-save as UTF-8.");
+        const task = blk.marker.task;
+        const outcome = tasks.patchCheckboxByte(self.path[0..self.path_len :0], self.file_size, self.file_time, task.mark_offset, task.checked, null);
+        if (self.finishCheckboxPatch(block_idx, !task.checked, outcome)) |ok_res| {
+            self.undo.record(.{
+                .block = block_idx,
+                .mark_offset = task.mark_offset,
+                .old_byte = ok_res.ok.old_byte,
+                .new_byte = ok_res.ok.new_byte,
+            });
+        }
+    }
+
+    pub fn canUndo(self: *const DocView) bool {
+        return self.undo.canUndo();
+    }
+    pub fn canRedo(self: *const DocView) bool {
+        return self.undo.canRedo();
+    }
+
+    /// Undoes (or redoes) the last checkbox toggle, in the file.
+    pub fn stepUndo(self: *DocView, redo: bool) void {
+        const d = self.doc orelse return;
+        if (self.path_len == 0) return;
+        if (self.file_utf16) return self.setPersistWarning("Cannot modify checkbox in a UTF-16 file; re-save as UTF-8.");
+        const act = (if (redo) self.undo.popRedo() else self.undo.popUndo()) orelse return;
+        if (act.block >= d.blocks.items.len or d.blocks.items[act.block].marker != .task or
+            d.blocks.items[act.block].marker.task.mark_offset != act.mark_offset)
+        {
+            self.undo.clear();
+            return;
+        }
+        const expect_checked = (if (redo) act.old_byte else act.new_byte) != ' ';
+        const target_byte = if (redo) act.new_byte else act.old_byte;
+        const outcome = tasks.patchCheckboxByte(self.path[0..self.path_len :0], self.file_size, self.file_time, act.mark_offset, expect_checked, target_byte);
+        if (self.finishCheckboxPatch(act.block, target_byte != ' ', outcome) != null) {
+            if (redo) self.undo.pushUndo(act) else self.undo.pushRedo(act);
+        } else if (outcome != .changed_on_disk) {
+            if (redo) self.undo.pushRedo(act) else self.undo.pushUndo(act);
+        }
+    }
+
+    /// The task at the caret (Space/Enter toggle it).
+    fn caretTask(self: *const DocView) ?usize {
+        if (!self.caret_active or self.sel_a != self.sel_b) return null;
+        const d = self.doc orelse return null;
+        return d.taskBlockAt(self.caret_pos);
+    }
+
     fn updateCursor(self: *DocView) void {
-        const c: lt.platform.Cursor = if (self.linkWillNavigate(self.hover_link)) .hand else if (self.hover_text) .ibeam else .arrow;
+        const c: lt.platform.Cursor = if (self.linkWillNavigate(self.hover_link) or self.v.checkbox_hover != null) .hand else if (self.hover_text) .ibeam else .arrow;
         if (self.base.cursor == c) return;
         self.base.cursor = c;
         if (self.base.ui) |ui| ui.updateCursor();
@@ -1615,7 +1760,9 @@ pub const DocView = struct {
             self.v.bar_hover = bh;
             self.base.invalidate();
         }
-        self.hover_text = bh == null and self.textPosAtPoint(p) != null;
+        const ch = if (bh == null) self.checkboxAtPoint(p) else null;
+        self.setCheckboxHover(ch);
+        self.hover_text = bh == null and ch == null and self.textPosAtPoint(p) != null;
         self.setHoverLink(self.linkAtPoint(p));
         self.updateCursor();
     }
@@ -1652,6 +1799,8 @@ pub const DocView = struct {
                 self.mouse = m.pos;
                 if (self.hdrag) |dr| {
                     if (self.v.setScrollX(dr.block, dr.sx0 + (m.pos.x - dr.x0) * dr.ratio)) wd.invalidate();
+                } else if (self.down_checkbox) |dc| {
+                    self.setCheckboxHover(if (self.checkboxAtPoint(m.pos) == dc) dc else null);
                 } else if (self.selecting) {
                     self.onSelectDrag(m.pos);
                 } else {
@@ -1661,6 +1810,7 @@ pub const DocView = struct {
             .pointer_leave => {
                 self.mouse_inside = false;
                 self.hover_text = false;
+                if (self.down_checkbox == null) self.setCheckboxHover(null);
                 self.setHoverLink(null);
             },
             .pointer_down => |b| switch (b.button) {
@@ -1670,6 +1820,11 @@ pub const DocView = struct {
                     ctx.handle();
                     if (self.barAtPoint(b.pos)) |i| return self.onBarDown(i, b.pos);
                     if (!self.inContent(b.pos)) return;
+                    if (self.checkboxAtPoint(b.pos)) |cb| {
+                        self.down_checkbox = cb;
+                        self.setCheckboxHover(cb);
+                        return;
+                    }
                     self.onLeftDown(b);
                 },
                 .back => {
@@ -1689,6 +1844,12 @@ pub const DocView = struct {
                 const moved = self.sel_moved;
                 const was_selecting = self.selecting;
                 self.selecting = false;
+                if (self.down_checkbox) |dc| {
+                    self.down_checkbox = null;
+                    if (self.checkboxAtPoint(b.pos) == dc) self.toggleCheckbox(dc);
+                    self.onMove(b.pos);
+                    return;
+                }
                 const dl = self.down_link;
                 self.down_link = null;
                 // A click without dragging follows a link (down and up on the same one).
@@ -1696,6 +1857,7 @@ pub const DocView = struct {
             },
             .capture_lost => {
                 self.down_link = null;
+                self.down_checkbox = null;
                 self.selecting = false;
                 self.hdrag = null;
                 self.stopAutoscroll();
@@ -1714,6 +1876,8 @@ pub const DocView = struct {
                 .w => if (shift) self.shrinkSelection() else self.expandSelection(),
                 .a => self.selectAll(),
                 .c => if (!self.copySelection()) return false,
+                .z => self.stepUndo(shift),
+                .y => self.stepUndo(true),
                 .left => if (self.hasCaretOrSelection()) self.moveCaret(.word_left, shift) else return false,
                 .right => if (self.hasCaretOrSelection()) self.moveCaret(.word_right, shift) else return false,
                 .home => if (self.hasCaretOrSelection()) self.moveCaret(.doc_start, shift) else self.scrollTo(0),
@@ -1730,7 +1894,21 @@ pub const DocView = struct {
             .down => if (self.hasCaretOrSelection()) self.moveCaret(.line_down, shift) else self.scrollBy(self.lineStep()),
             .page_up => self.scrollBy(-page),
             .page_down => self.scrollBy(page),
-            .space => self.scrollBy(if (k.mods.shift) -page else page),
+            .space => if (!shift and self.caretTask() != null) {
+                self.resetCaretIdleTimer();
+                self.toggleCheckbox(self.caretTask().?);
+            } else self.scrollBy(if (shift) -page else page),
+            .enter => {
+                if (shift or !self.caret_active or self.sel_a != self.sel_b) return false;
+                const d = self.doc orelse return false;
+                if (d.spanLocAt(self.caret_pos)) |loc| if (d.linkAt(loc.runs, self.caret_pos)) |li| {
+                    if (self.linkWillNavigate(li)) self.followLink(li);
+                    return true;
+                };
+                const tb = d.taskBlockAt(self.caret_pos) orelse return false;
+                self.resetCaretIdleTimer();
+                self.toggleCheckbox(tb);
+            },
             .home => if (self.hasCaretOrSelection()) self.moveCaret(.line_home, shift) else self.scrollTo(0),
             .end => if (self.hasCaretOrSelection()) self.moveCaret(.line_end, shift) else self.scrollTo(self.v.height),
             .backspace => self.navigate(.back),
