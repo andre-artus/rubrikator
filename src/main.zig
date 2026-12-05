@@ -69,6 +69,25 @@ fn showUsage(platform: *lt.Platform) void {
     _ = platform.messageBox(null, .{ .title = app_name, .text = comptime usageText("\n"), .icon = .info });
 }
 
+/// Opens Explorer on `path`: the folder itself, or (`select`) its folder with it selected.
+fn showInExplorer(path: []const u16, select: bool) void {
+    var buf: [util.max_path + 16]u16 = undefined;
+    if (!select) {
+        if (path.len >= buf.len) return;
+        @memcpy(buf[0..path.len], path);
+        buf[path.len] = 0;
+        _ = w.ShellExecuteW(null, w.L("open"), buf[0..path.len :0], null, null, w.SW_SHOWNORMAL);
+        return;
+    }
+    const pre = w.L("/select,\"");
+    if (pre.len + path.len + 2 > buf.len) return;
+    @memcpy(buf[0..pre.len], pre);
+    @memcpy(buf[pre.len..][0..path.len], path);
+    buf[pre.len + path.len] = '"';
+    buf[pre.len + path.len + 1] = 0;
+    _ = w.ShellExecuteW(null, w.L("open"), w.L("explorer.exe"), buf[0 .. pre.len + path.len + 1 :0], null, w.SW_SHOWNORMAL);
+}
+
 /// Adds rubrikator to Explorer or removes it, and says how that went. False on failure.
 fn registerShell(platform: *lt.Platform, owner: ?*lt.Window, what: enum { register, unregister }) bool {
     switch (what) {
@@ -108,6 +127,12 @@ pub const App = struct {
     /// The folders expanded in the Files tree, per top folder.
     expanded: expanded.Store = undefined,
     recent_button: *lt.Widget = undefined,
+    /// Right-click menus: the Files tree, the Contents tree, the document (filled as they open).
+    files_menu: ?*lt.ContextMenu = null,
+    contents_menu: ?*lt.ContextMenu = null,
+    doc_menu: ?*lt.ContextMenu = null,
+    /// The link under the pointer when the document's menu opened.
+    menu_link: ?u32 = null,
     /// Live reload: the Files folder (with its subfolders), and the document's folder when
     /// it isn't inside that one.
     root_watch: Watch = .{},
@@ -153,6 +178,7 @@ pub const App = struct {
         self.root_watch.stop();
         self.doc_watch.stop();
         if (self.recent) |r| r.destroy();
+        for ([_]?*lt.ContextMenu{ self.files_menu, self.contents_menu, self.doc_menu }) |m| if (m) |cm| cm.destroy();
         self.expanded.deinit();
     }
 
@@ -232,6 +258,7 @@ pub const App = struct {
         self.ui.on_unhandled_input = .of(App, self, onUnhandledInput);
         self.ui.on_files_dropped = .of(App, self, onFilesDropped);
         self.ui.on_close_requested = .of(App, self, onCloseRequested);
+        try self.buildContextMenus();
         self.showSidebar(self.saved.sidebar);
         self.tabs.select(self.saved.tab);
         self.onDocHistory(self.doc);
@@ -581,6 +608,155 @@ pub const App = struct {
             return self.openFile(full);
         }
         self.setStatus("Not a Markdown file: " ++ app_name ++ " opens folders and .md, .markdown, .mdown, .mkd, .mkdn, .mdwn, .mdx and .txt files", .{});
+    }
+
+    // ------------------------------------------------------------ context menus
+
+    fn buildContextMenus(self: *App) !void {
+        self.files_menu = try lt.ContextMenu.create(self.gpa);
+        self.contents_menu = try lt.ContextMenu.create(self.gpa);
+        self.doc_menu = try lt.ContextMenu.create(self.gpa);
+        self.file_tree.tree.widget().context_menu = .{ .ctx = self, .show = showFilesMenu };
+        self.contents.tree.widget().context_menu = .{ .ctx = self, .show = showContentsMenu };
+        self.doc.widget().context_menu = .{ .ctx = self, .show = showDocMenu };
+    }
+
+    /// Open, Open in Explorer, Copy path, Expand / Collapse (the row was selected by the
+    /// right click).
+    fn showFilesMenu(ctx: *anyopaque, owner: *lt.Widget, pos: lt.Point) void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        const it = self.file_tree.selectedItem() orelse return;
+        const m = self.files_menu.?;
+        m.menu.clear();
+        _ = m.add(.{ .text = if (it.dir) "&Expand" else "&Open", .icon = if (it.dir) lt.icons.folder_open else lt.icons.open, .on_click = .of(App, self, ctxFilesOpen) }) catch {};
+        _ = m.add(.{ .text = "Open in E&xplorer", .icon = lt.icons.folder, .on_click = .of(App, self, ctxFilesExplorer) }) catch {};
+        _ = m.add(.{ .text = "&Copy path", .icon = lt.icons.copy, .on_click = .of(App, self, ctxFilesCopyPath) }) catch {};
+        if (it.dir) {
+            m.addSeparator() catch {};
+            _ = m.add(.{ .text = "Expand &all below", .icon = lt.icons.expand_all, .on_click = .of(App, self, ctxFilesExpand) }) catch {};
+            _ = m.add(.{ .text = "Co&llapse all below", .icon = lt.icons.collapse_all, .on_click = .of(App, self, ctxFilesCollapse) }) catch {};
+        }
+        m.showAt(owner, pos);
+    }
+
+    fn ctxFilesOpen(self: *App, _: *lt.MenuItem) void {
+        self.file_tree.openSelected();
+    }
+    fn ctxFilesExplorer(self: *App, _: *lt.MenuItem) void {
+        const it = self.file_tree.selectedItem() orelse return;
+        showInExplorer(it.path, !it.dir);
+    }
+    fn ctxFilesCopyPath(self: *App, _: *lt.MenuItem) void {
+        const it = self.file_tree.selectedItem() orelse return;
+        self.copyPath(it.path);
+    }
+    fn ctxFilesExpand(self: *App, _: *lt.MenuItem) void {
+        self.file_tree.expandSelected();
+    }
+    fn ctxFilesCollapse(self: *App, _: *lt.MenuItem) void {
+        self.file_tree.collapseSelected();
+    }
+
+    /// Go to, Copy link to heading, Expand / Collapse.
+    fn showContentsMenu(ctx: *anyopaque, owner: *lt.Widget, pos: lt.Point) void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        if (self.contents.selectedBlock() == null) return;
+        const m = self.contents_menu.?;
+        m.menu.clear();
+        _ = m.add(.{ .text = "&Go to", .icon = lt.icons.forward, .on_click = .of(App, self, ctxContentsGo) }) catch {};
+        _ = m.add(.{ .text = "Copy &link to heading", .icon = lt.icons.copy, .on_click = .of(App, self, ctxContentsCopyLink) }) catch {};
+        m.addSeparator() catch {};
+        _ = m.add(.{ .text = "Expand &all below", .icon = lt.icons.expand_all, .on_click = .of(App, self, ctxContentsExpand) }) catch {};
+        _ = m.add(.{ .text = "Co&llapse all below", .icon = lt.icons.collapse_all, .on_click = .of(App, self, ctxContentsCollapse) }) catch {};
+        m.showAt(owner, pos);
+    }
+
+    fn ctxContentsGo(self: *App, _: *lt.MenuItem) void {
+        self.contents.goSelected();
+    }
+    fn ctxContentsCopyLink(self: *App, _: *lt.MenuItem) void {
+        if (self.contents.selectedBlock()) |b| self.copyHeadingLink(b);
+    }
+    fn ctxContentsExpand(self: *App, _: *lt.MenuItem) void {
+        self.contents.expandSelected();
+    }
+    fn ctxContentsCollapse(self: *App, _: *lt.MenuItem) void {
+        self.contents.collapseSelected();
+    }
+
+    /// Copy, Select all, Copy link address (on a link), Copy link to this section, Open
+    /// containing folder.
+    fn showDocMenu(ctx: *anyopaque, owner: *lt.Widget, pos: lt.Point) void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        const d = self.doc.doc orelse return;
+        if (self.doc.lb.open) return;
+        self.menu_link = self.doc.hover_link;
+        const m = self.doc_menu.?;
+        m.menu.clear();
+        _ = m.add(.{ .text = "&Copy", .shortcut = "Ctrl+C", .icon = lt.icons.copy, .enabled = self.doc.hasSelection(), .on_click = .of(App, self, ctxDocCopy) }) catch {};
+        _ = m.add(.{ .text = "Select &all", .shortcut = "Ctrl+A", .on_click = .of(App, self, ctxDocSelectAll) }) catch {};
+        m.addSeparator() catch {};
+        if (self.menu_link) |i| if (i < d.links.items.len) {
+            _ = m.add(.{ .text = "Copy link a&ddress", .on_click = .of(App, self, ctxDocCopyLinkAddress) }) catch {};
+        };
+        _ = m.add(.{ .text = "Copy link to this &section", .enabled = self.contents.currentBlock() != null, .on_click = .of(App, self, ctxDocCopySectionLink) }) catch {};
+        _ = m.add(.{ .text = "Open containing &folder", .icon = lt.icons.folder, .on_click = .of(App, self, ctxDocOpenFolder) }) catch {};
+        m.showAt(owner, pos);
+    }
+
+    fn ctxDocCopy(self: *App, _: *lt.MenuItem) void {
+        _ = self.doc.copySelection();
+    }
+    fn ctxDocSelectAll(self: *App, _: *lt.MenuItem) void {
+        self.doc.selectAll();
+    }
+    fn ctxDocCopyLinkAddress(self: *App, _: *lt.MenuItem) void {
+        const d = self.doc.doc orelse return;
+        const i = self.menu_link orelse return;
+        if (i >= d.links.items.len) return;
+        self.copyText(d.links.items[i].target, "Copied the link address");
+    }
+    fn ctxDocCopySectionLink(self: *App, _: *lt.MenuItem) void {
+        if (self.contents.currentBlock()) |b| self.copyHeadingLink(b);
+    }
+    fn ctxDocOpenFolder(self: *App, _: *lt.MenuItem) void {
+        if (self.doc.path_len > 0) showInExplorer(self.doc.docPath(), true);
+    }
+
+    /// "name.md#slug" for a heading of the open document.
+    fn copyHeadingLink(self: *App, block: u32) void {
+        const d = self.doc.doc orelse return;
+        if (block >= d.blocks.items.len) return;
+        var wbuf: [512]u16 = undefined;
+        const text = std.mem.trim(u16, d.plainText(d.blocks.items[block], &wbuf), &.{ ' ', 0x2028 });
+        var sbuf: [512]u8 = undefined;
+        var slug: []const u8 = dm.slugify(text, &sbuf);
+        // The slug the document resolves to this heading (an explicit {#id}, or a
+        // de-duplicated "-1" slug, when the plain one points elsewhere).
+        if (d.anchors.get(slug) != block) {
+            var it = d.anchors.iterator();
+            while (it.next()) |e| if (e.value_ptr.* == block) {
+                slug = e.key_ptr.*;
+                break;
+            };
+        }
+        const path = self.doc.docPath();
+        const name16 = path[if (std.mem.lastIndexOfScalar(u16, path, '\\')) |i| i + 1 else 0..];
+        var nbuf: [512]u8 = undefined;
+        const name = util.utf16ToUtf8Buf(name16, &nbuf);
+        var out: [1100]u8 = undefined;
+        const link = std.fmt.bufPrint(&out, "{s}#{s}", .{ name, slug }) catch return;
+        self.copyText(link, "Copied the link to the heading");
+    }
+
+    fn copyPath(self: *App, path: []const u16) void {
+        var buf: [util.max_path * 3]u8 = undefined;
+        self.copyText(util.utf16ToUtf8Buf(path, &buf), "Copied the path");
+    }
+
+    fn copyText(self: *App, text: []const u8, done: []const u8) void {
+        self.platform.setClipboardText(text) catch return self.setStatus("Couldn't copy to the clipboard", .{});
+        self.setStatus("{s}: {s}", .{ done, text });
     }
 
     // ------------------------------------------------------------ recent

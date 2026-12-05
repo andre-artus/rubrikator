@@ -251,6 +251,34 @@ pub const Contents = struct {
         }
     }
 
+    /// The selected heading's block (what its context menu acts on).
+    pub fn selectedBlock(self: *const Contents) ?u32 {
+        const n = self.tree.selected orelse return null;
+        return @intCast(n.tag);
+    }
+
+    /// The block of the section at the top of the view.
+    pub fn currentBlock(self: *const Contents) ?u32 {
+        const c = self.current orelse return null;
+        return @intCast(self.nodes.items[c].tag);
+    }
+
+    pub fn goSelected(self: *Contents) void {
+        self.go(self.tree);
+    }
+
+    pub fn expandSelected(self: *Contents) void {
+        const n = self.tree.selected orelse return;
+        _ = self.tree.expandAll(n, .{});
+    }
+
+    pub fn collapseSelected(self: *Contents) void {
+        const n = self.tree.selected orelse return;
+        self.syncing = true;
+        defer self.syncing = false;
+        self.tree.collapseAll(n);
+    }
+
     pub fn collapseAll(self: *Contents) void {
         self.syncing = true;
         defer self.syncing = false;
@@ -264,7 +292,8 @@ pub const Contents = struct {
     }
 
     fn onSelect(self: *Contents, t: *lt.TreeView) void {
-        if (self.syncing) return;
+        // A right click selects for the context menu, which decides what to do.
+        if (self.syncing or t.context_click) return;
         self.go(t);
     }
 

@@ -309,6 +309,32 @@ pub const FileTree = struct {
         return false;
     }
 
+    /// The selected row's file or folder (what its context menu acts on).
+    pub fn selectedItem(self: *const FileTree) ?struct { path: [:0]const u16, dir: bool } {
+        const n = self.tree.selected orelse return null;
+        const it = itemOf(n);
+        return .{ .path = it.path, .dir = it.dir };
+    }
+
+    /// Opens the selected file (as a click does).
+    pub fn openSelected(self: *FileTree) void {
+        const n = self.tree.selected orelse return;
+        const it = itemOf(n);
+        if (it.dir) return self.tree.setExpanded(n, true);
+        self.chosen = it.path;
+        self.on_open.call(self);
+    }
+
+    pub fn expandSelected(self: *FileTree) void {
+        const n = self.tree.selected orelse return;
+        _ = self.tree.expandAll(n, .{ .max_nodes = 2000 });
+    }
+
+    pub fn collapseSelected(self: *FileTree) void {
+        const n = self.tree.selected orelse return;
+        self.tree.collapseAll(n);
+    }
+
     /// The row showing `path`, if it's in the tree.
     fn findNode(self: *FileTree, path: []const u16) ?*lt.TreeNode {
         var parent: ?*lt.TreeNode = null;
@@ -395,7 +421,8 @@ pub const FileTree = struct {
     }
 
     fn onSelect(self: *FileTree, t: *lt.TreeView) void {
-        if (self.syncing) return;
+        // A right click selects for the context menu, which decides what to do.
+        if (self.syncing or t.context_click) return;
         const node = t.selected orelse return;
         const it = itemOf(node);
         if (it.dir) return;
