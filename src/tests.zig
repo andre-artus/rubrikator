@@ -5,4 +5,5 @@ test {
     _ = @import("main.zig");
     _ = @import("util.zig");
     _ = @import("contents.zig");
+    _ = @import("files.zig");
 }

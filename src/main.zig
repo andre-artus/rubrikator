@@ -12,6 +12,8 @@ const dm = @import("doc.zig");
 const DocView = @import("docview.zig").DocView;
 const warnbar = @import("warnbar.zig");
 const contents = @import("contents.zig");
+const files = @import("files.zig");
+const filetree = @import("filetree.zig");
 
 pub const app_name = "rubrikator";
 
@@ -76,6 +78,9 @@ pub const App = struct {
     doc: *DocView = undefined,
     warn_bar: *warnbar.Bar = undefined,
     contents: *contents.Contents = undefined,
+    file_tree: *filetree.FileTree = undefined,
+    /// Every Markdown file under the folder at the top of the Files tree (wiki links).
+    index: files.Index = .{},
     /// The document the contents were built for (rebuilt when it changes).
     contents_doc: ?*const dm.Doc = null,
     warn_path: [1024]u8 = undefined,
@@ -124,15 +129,19 @@ pub const App = struct {
 
         self.contents = try contents.Contents.create(gpa);
         self.contents.on_go = .of(App, self, onContentsGo);
+        self.file_tree = try filetree.FileTree.create(gpa);
+        self.file_tree.on_open = .of(App, self, onFileChosen);
+        self.file_tree.on_root = .of(App, self, onFilesRoot);
         self.tabs = try lt.TabView.create(gpa, .{ .pages = &.{
             .{ .title = "Contents", .icon = lt.icons.contents, .content = self.contents.widget() },
-            .{ .title = "Files", .icon = lt.icons.folder, .content = try placeholder(gpa, "No folder open") },
+            .{ .title = "Files", .icon = lt.icons.folder, .content = self.file_tree.widget() },
             .{ .title = "Search", .icon = lt.icons.search, .content = try placeholder(gpa, "Search the folder") },
         } });
         self.doc = try DocView.create(self.platform, self.ui.theme.is_dark);
         self.doc.message = welcome_text;
         self.doc.on_change = .of(App, self, onDocChange);
         self.doc.on_scroll = .of(App, self, onDocScroll);
+        self.doc.find_by_name = .{ .ctx = self, .func = findByName };
         self.doc.on_jump = .of(App, self, onDocJump);
         self.doc.on_first_paint = .of(App, self, onFirstPaint);
         self.doc.on_hover = .of(App, self, onDocHover);
@@ -237,6 +246,9 @@ pub const App = struct {
         const cmenu = try view.addSubmenu("&Contents");
         _ = try cmenu.add(.{ .text = "&Expand all", .icon = lt.icons.expand_all, .on_click = .of(App, self, cmdContentsExpand) });
         _ = try cmenu.add(.{ .text = "&Collapse all", .icon = lt.icons.collapse_all, .on_click = .of(App, self, cmdContentsCollapse) });
+        const fmenu = try view.addSubmenu("&Files");
+        _ = try fmenu.add(.{ .text = "&Expand all", .icon = lt.icons.expand_all, .on_click = .of(App, self, cmdFilesExpand) });
+        _ = try fmenu.add(.{ .text = "&Collapse all", .icon = lt.icons.collapse_all, .on_click = .of(App, self, cmdFilesCollapse) });
         try view.addSeparator();
         const theme = try view.addSubmenu("&Theme");
         _ = try theme.add(.{ .text = "&System", .on_click = .of(App, self, cmdThemeSystem) });
@@ -246,6 +258,7 @@ pub const App = struct {
         const go = try bar.addMenu("&Go");
         _ = try go.add(.{ .text = "&Back", .shortcut = "Alt+Left", .icon = lt.icons.back, .on_click = .of(App, self, cmdBack) });
         _ = try go.add(.{ .text = "&Forward", .shortcut = "Alt+Right", .icon = lt.icons.forward, .on_click = .of(App, self, cmdForward) });
+        _ = try go.add(.{ .text = "&Up a folder", .shortcut = "Alt+Up", .icon = lt.icons.up, .on_click = .of(App, self, cmdUp) });
 
         const help = try bar.addMenu("&Help");
         _ = try help.add(.{ .text = "&Command line…", .icon = lt.icons.help, .on_click = .of(App, self, cmdUsage) });
@@ -325,7 +338,8 @@ pub const App = struct {
 
     /// Opens a folder: its README or index file, if it has one.
     pub fn openFolder(self: *App, dir: []const u16) void {
-        self.doc.setRoot(dir);
+        self.setRoot(dir);
+        self.file_tree.open(dir);
         var name: [util.max_path]u16 = undefined;
         for ([_][]const u16{ w.L("\\README.md"), w.L("\\readme.md"), w.L("\\index.md") }) |leaf| {
             if (dir.len + leaf.len >= name.len) break;
@@ -364,6 +378,7 @@ pub const App = struct {
             @memcpy(self.shown_path[0..d.path_len], d.docPath());
             var u8buf: [1024]u8 = undefined;
             self.setStatus("{s}", .{util.utf16ToUtf8Buf(d.docPath(), &u8buf)});
+            self.file_tree.showFile(d.docPath());
         }
     }
 
@@ -443,14 +458,16 @@ pub const App = struct {
     fn expandAll(self: *App) void {
         switch (self.visibleTree()) {
             .contents => self.contents.expandAll(),
-            .files, .none => {},
+            .files => self.file_tree.expandAll(),
+            .none => {},
         }
     }
 
     fn collapseAll(self: *App) void {
         switch (self.visibleTree()) {
             .contents => self.contents.collapseAll(),
-            .files, .none => {},
+            .files => self.file_tree.collapseAll(),
+            .none => {},
         }
     }
 
@@ -471,6 +488,43 @@ pub const App = struct {
     }
     fn cmdContentsCollapse(self: *App, _: *lt.MenuItem) void {
         self.contents.collapseAll();
+    }
+
+    // ------------------------------------------------------------ files
+
+    /// The folder links, stylesheets and the wiki index are relative to.
+    fn setRoot(self: *App, dir: []const u16) void {
+        self.doc.setRoot(dir);
+        self.index.setRoot(dir);
+    }
+
+    fn onFilesRoot(self: *App, t: *filetree.FileTree) void {
+        self.setRoot(t.folder());
+    }
+
+    fn onFileChosen(self: *App, t: *filetree.FileTree) void {
+        if (util.eqlPath(t.chosen, self.doc.docPath())) return;
+        self.doc.pushHistory();
+        self.openFile(t.chosen);
+    }
+
+    fn findByName(ctx: *anyopaque, name: []const u16, buf: *[util.max_path]u16) ?[:0]const u16 {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        const p = self.index.findByName(name) orelse return null;
+        if (p.len >= buf.len) return null;
+        @memcpy(buf[0..p.len], p);
+        buf[p.len] = 0;
+        return buf[0..p.len :0];
+    }
+
+    fn cmdUp(self: *App, _: *lt.MenuItem) void {
+        self.file_tree.goUp();
+    }
+    fn cmdFilesExpand(self: *App, _: *lt.MenuItem) void {
+        self.file_tree.expandAll();
+    }
+    fn cmdFilesCollapse(self: *App, _: *lt.MenuItem) void {
+        self.file_tree.collapseAll();
     }
 
     // ------------------------------------------------------------ warnings
