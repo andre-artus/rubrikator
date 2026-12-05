@@ -15,6 +15,7 @@ const contents = @import("contents.zig");
 const files = @import("files.zig");
 const filetree = @import("filetree.zig");
 const searchpanel = @import("searchpanel.zig");
+const recent = @import("recent.zig");
 
 pub const app_name = "rubrikator";
 
@@ -81,6 +82,8 @@ pub const App = struct {
     contents: *contents.Contents = undefined,
     file_tree: *filetree.FileTree = undefined,
     search_panel: *searchpanel.SearchPanel = undefined,
+    recent: ?*recent.Recent = null,
+    recent_button: *lt.Widget = undefined,
     /// Every Markdown file under the folder at the top of the Files tree (wiki links).
     index: files.Index = .{},
     /// The document the contents were built for (rebuilt when it changes).
@@ -100,8 +103,11 @@ pub const App = struct {
     shown_len: usize = 0,
     sidebar_shown: bool = true,
     trace: Trace = .{},
-    /// When the first frame was drawn (ms since the process started).
+    /// When the first frame was drawn (ms since the process started); 0 when the window
+    /// started with nothing open (the title then leaves it out).
     startup_ms: f64 = 0,
+    /// A document was open when the window was first shown.
+    timed_start: bool = false,
     status_buf: [1024]u8 = undefined,
     title_buf: [1024]u8 = undefined,
 
@@ -109,14 +115,17 @@ pub const App = struct {
         return .{ .gpa = gpa, .io = io, .platform = platform };
     }
 
+    /// After the Ui is destroyed.
     pub fn deinit(self: *App) void {
-        _ = self;
+        if (self.recent) |r| r.destroy();
     }
 
     // ------------------------------------------------------------ building
 
     pub fn build(self: *App, theme_mode: lt.ThemeMode) !void {
         const gpa = self.gpa;
+        self.recent = try recent.Recent.create(gpa, welcome_text);
+        self.recentList().on_open = .of(App, self, onRecentOpen);
         self.ui = try lt.Ui.create(gpa, self.platform, .{
             .window = .{ .title = app_name, .width = 1100, .height = 760, .min_width = 480, .min_height = 320, .icon = 1, .accept_files = true },
             .theme_mode = theme_mode,
@@ -163,7 +172,7 @@ pub const App = struct {
         self.warn_bar.widget().layout.row = 0;
         self.find_bar = try self.buildFindBar();
         self.doc.widget().layout.row = 2;
-        const doc_pane = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .auto, .fill }, .children = &.{ self.warn_bar.widget(), self.find_bar, self.doc.widget() } });
+        const doc_pane = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .auto, .fill }, .children = &.{ self.warn_bar.widget(), self.find_bar, self.doc.widget(), self.recentList().widget() } });
         self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = doc_pane.widget(), .position = 260, .min_first = 160, .min_second = 300 });
         self.split.widget().layout.row = 2;
 
@@ -172,6 +181,8 @@ pub const App = struct {
         self.ui.on_theme_changed = .of(App, self, onThemeChanged);
         self.ui.on_unhandled_input = .of(App, self, onUnhandledInput);
         self.onDocHistory(self.doc);
+        self.recentList().rebuild();
+        self.updateWelcome();
         self.ui.setFocus(self.doc.widget());
         self.trace.mark("ui");
     }
@@ -211,6 +222,11 @@ pub const App = struct {
         const file = try bar.addMenu("&File");
         _ = try file.add(.{ .text = "&Open file…", .shortcut = "Ctrl+O", .icon = lt.icons.open, .on_click = .of(App, self, cmdOpenFile) });
         _ = try file.add(.{ .text = "Open &folder…", .shortcut = "Ctrl+Shift+O", .icon = lt.icons.folder_open, .on_click = .of(App, self, cmdOpenFolder) });
+        try file.addSeparator();
+        const r = self.recentList();
+        r.folders_menu = try file.addSubmenu("Recent fol&ders");
+        r.files_menu = try file.addSubmenu("Recent fil&es");
+        _ = try file.add(.{ .text = "&Recent…", .shortcut = "Ctrl+R", .icon = lt.icons.history, .on_click = .of(App, self, cmdRecent) });
         try file.addSeparator();
         _ = try file.add(.{ .text = "&Close", .shortcut = "Ctrl+F4", .icon = lt.icons.close, .on_click = .of(App, self, cmdExit) });
 
@@ -275,6 +291,7 @@ pub const App = struct {
             try lt.ToolBar.separator(gpa),
             try lt.ToolBar.iconButton(gpa, lt.icons.back, "Back (Alt+Left)", .of(App, self, onBackButton)),
             try lt.ToolBar.iconButton(gpa, lt.icons.forward, "Forward (Alt+Right)", .of(App, self, onForwardButton)),
+            try lt.ToolBar.iconButton(gpa, lt.icons.history, "Recent folders and files (Ctrl+R)", .of(App, self, onRecentButton)),
             try lt.ToolBar.separator(gpa),
             try lt.ToolBar.iconButton(gpa, lt.icons.expand_all, "Expand all (Ctrl+Shift+Plus)", .of(App, self, onExpandAllButton)),
             try lt.ToolBar.iconButton(gpa, lt.icons.collapse_all, "Collapse all (Ctrl+Shift+Minus)", .of(App, self, onCollapseAllButton)),
@@ -282,6 +299,7 @@ pub const App = struct {
         const kids = tb.widget().children.items;
         self.back_button = kids[2];
         self.forward_button = kids[3];
+        self.recent_button = kids[4];
         return tb.widget();
     }
 
@@ -345,6 +363,8 @@ pub const App = struct {
     pub fn openFolder(self: *App, dir: []const u16) void {
         self.setRoot(dir);
         self.file_tree.open(dir);
+        self.recentList().record(.folder, dir);
+        self.updateWelcome();
         var name: [util.max_path]u16 = undefined;
         for ([_][]const u16{ w.L("\\README.md"), w.L("\\readme.md"), w.L("\\index.md") }) |leaf| {
             if (dir.len + leaf.len >= name.len) break;
@@ -384,12 +404,14 @@ pub const App = struct {
             var u8buf: [1024]u8 = undefined;
             self.setStatus("{s}", .{util.utf16ToUtf8Buf(d.docPath(), &u8buf)});
             self.file_tree.showFile(d.docPath());
+            self.recentList().record(.file, d.docPath());
         }
+        self.updateWelcome();
     }
 
     fn onFirstPaint(self: *App, _: *DocView) void {
         self.trace.mark("drawn");
-        self.startup_ms = util.msSinceProcessStart();
+        if (self.timed_start and self.startup_ms == 0) self.startup_ms = util.msSinceProcessStart();
         self.updateTitle();
     }
 
@@ -446,6 +468,44 @@ pub const App = struct {
                 }
             },
         }
+    }
+
+    // ------------------------------------------------------------ recent
+
+    fn recentList(self: *App) *recent.Recent {
+        return self.recent.?;
+    }
+
+    /// The welcome screen takes the document's place while nothing is open.
+    fn updateWelcome(self: *App) void {
+        const show = self.doc.doc == null and self.file_tree.folder().len == 0;
+        const wel = self.recentList().widget();
+        if (wel.isVisible() == show and self.doc.widget().isVisible() == !show) return;
+        wel.setVisible(show);
+        self.doc.widget().setVisible(!show);
+        if (show) {
+            if (self.recentList().count() > 0) self.ui.setFocus(self.recentList().list.widget());
+        } else if (self.ui.focused) |f| {
+            if (wel.isAncestorOrSelf(f)) self.ui.setFocus(self.doc.widget());
+        }
+    }
+
+    fn onRecentOpen(self: *App, r: *recent.Recent) void {
+        if (!util.exists(r.chosen)) return self.setStatus("That {s} no longer exists", .{if (r.chosen_kind == .folder) "folder" else "file"});
+        switch (r.chosen_kind) {
+            .folder => self.openFolder(r.chosen),
+            .file => {
+                if (self.doc.doc != null) self.doc.pushHistory();
+                self.openFile(r.chosen);
+            },
+        }
+    }
+
+    fn cmdRecent(self: *App, _: *lt.MenuItem) void {
+        self.recentList().showPopup(self.recent_button);
+    }
+    fn onRecentButton(self: *App, _: *lt.Button) void {
+        self.recentList().showPopup(self.recent_button);
     }
 
     // ------------------------------------------------------------ contents
@@ -700,9 +760,15 @@ pub const App = struct {
         const info: []const u8 = if (self.doc.doc == null) "" else if (self.trace.on)
             self.trace.text(&info_buf, self.doc.paint_ms)
         else
-            std.fmt.bufPrint(&info_buf, "  \u{00b7}  {s}  \u{00b7}  start {d:.1} ms, parse {d:.2} ms, layout {d:.1} ms", .{ self.doc.dialect.name(), self.startup_ms, self.doc.parse_ms, self.doc.layout_ms }) catch "";
+            self.timings(&info_buf);
         const t = std.fmt.bufPrint(&self.title_buf, "{s}{s}" ++ app_name ++ "{s}", .{ name, sep, info }) catch app_name;
         win.setTitle(t) catch {};
+    }
+
+    fn timings(self: *App, buf: []u8) []const u8 {
+        var start_buf: [40]u8 = undefined;
+        const start = if (self.startup_ms > 0) std.fmt.bufPrint(&start_buf, "start {d:.1} ms, ", .{self.startup_ms}) catch "" else "";
+        return std.fmt.bufPrint(buf, "  \u{00b7}  {s}  \u{00b7}  {s}parse {d:.2} ms, layout {d:.1} ms", .{ self.doc.dialect.name(), start, self.doc.parse_ms, self.doc.layout_ms }) catch "";
     }
 
     fn cmdZoomIn(self: *App, _: *lt.MenuItem) void {
@@ -834,6 +900,7 @@ pub fn main(init: std.process.Init) !void {
     defer app.ui.destroy();
 
     if (args.path) |p| app.openPath(p);
+    app.timed_start = app.doc.doc != null;
     app.updateTitle();
     app.ui.show();
     app.trace.mark("shown");

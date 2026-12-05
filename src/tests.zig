@@ -7,4 +7,6 @@ test {
     _ = @import("contents.zig");
     _ = @import("files.zig");
     _ = @import("search.zig");
+    _ = @import("mru.zig");
+    _ = @import("recent.zig");
 }
