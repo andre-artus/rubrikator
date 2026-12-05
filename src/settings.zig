@@ -1,7 +1,7 @@
 //! What rubrikator remembers between runs, in HKCU\Software\rubrikator (the recent lists
 //! live there too, see recent.zig, and so do the expanded folders, see expanded.zig): the
-//! sidebar, its tab and width, the last folder, the window's place, the zoom and the
-//! theme. Missing or odd values fall back to the defaults.
+//! sidebar, its tab and width, the last folder, the window's place, the zoom, the theme
+//! and whether the Files tree shows only folders with Markdown. Missing or odd values fall back to the defaults.
 
 const std = @import("std");
 const w = @import("win32.zig");
@@ -23,6 +23,8 @@ pub const Settings = struct {
     zoom: u32 = 100,
     /// 0 system, 1 light, 2 dark.
     theme: u32 = 0,
+    /// View > Files > Only folders with Markdown.
+    only_markdown: bool = false,
     /// The window's restored frame (screen pixels) and whether it was maximized.
     placement: ?Placement = null,
 
@@ -36,6 +38,7 @@ pub const Settings = struct {
         s.sidebar_width = getDword(L("SidebarWidth"), s.sidebar_width, 120, 4000);
         s.zoom = getDword(L("Zoom"), s.zoom, 50, 300);
         s.theme = getDword(L("Theme"), s.theme, 0, 2);
+        s.only_markdown = getDword(L("OnlyMarkdownFolders"), 0, 0, 1) != 0;
         const width = getDword(L("WindowWidth"), 0, 200, 100_000);
         const height = getDword(L("WindowHeight"), 0, 150, 100_000);
         if (width > 0 and height > 0) s.placement = .{
@@ -55,6 +58,7 @@ pub const Settings = struct {
         setDword(L("SidebarWidth"), s.sidebar_width);
         setDword(L("Zoom"), s.zoom);
         setDword(L("Theme"), s.theme);
+        setDword(L("OnlyMarkdownFolders"), @intFromBool(s.only_markdown));
         if (s.placement) |pl| {
             setDword(L("WindowX"), @bitCast(pl.x));
             setDword(L("WindowY"), @bitCast(pl.y));

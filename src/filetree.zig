@@ -13,6 +13,7 @@ const lt = @import("lattice");
 const w = @import("win32.zig");
 const files = @import("files.zig");
 const expanded = @import("expanded.zig");
+const mdscan = @import("mdscan.zig");
 const util = @import("util.zig");
 
 /// What a node stands for (its `tag` points at one).
@@ -35,6 +36,15 @@ pub const FileTree = struct {
     saved_open: std.ArrayList([:0]u16) = .empty,
     /// Remembers which folders were expanded under each top folder (the "remember" extra).
     memory: ?*expanded.Store = null,
+    /// View > Files > Only folders with Markdown: folders with none beneath them are
+    /// hidden once the scanner has looked (needs `platform`).
+    only_markdown: bool = false,
+    platform: ?*lt.Platform = null,
+    scanner: ?*mdscan.Scanner = null,
+    /// Bumped whenever the tree is cleared, so answers about old nodes are dropped.
+    gen: u32 = 0,
+    /// Folders found to have no Markdown (not shown; asked again after a change on disk).
+    no_markdown: std.ArrayList([:0]u16) = .empty,
     filtering: bool = false,
     items: std.ArrayList(*Item) = .empty,
     /// The folder at the top of the tree (no trailing backslash, except "C:\").
@@ -85,6 +95,9 @@ pub const FileTree = struct {
     }
 
     pub fn destroy(self: *FileTree) void {
+        self.stopScanner();
+        self.forgetNoMarkdown();
+        self.no_markdown.deinit(self.gpa);
         self.clearSaved();
         self.saved_open.deinit(self.gpa);
         self.freeItems();
@@ -187,8 +200,7 @@ pub const FileTree = struct {
         if (self.filtering) return self.applyFilter();
         self.syncing = true;
         defer self.syncing = false;
-        self.tree.clear();
-        self.freeItems();
+        self.clearTree();
         self.fillChildren(null, self.folder());
         const any = self.tree.childrenOf(null).len > 0;
         self.tree.widget().setVisible(any);
@@ -240,15 +252,112 @@ pub const FileTree = struct {
         return node;
     }
 
+    fn clearTree(self: *FileTree) void {
+        self.gen +%= 1;
+        if (self.scanner) |sc| sc.clear();
+        self.tree.clear();
+        self.freeItems();
+    }
+
     fn fillChildren(self: *FileTree, parent: ?*lt.TreeNode, dir: []const u16) void {
         const entries = files.list(self.gpa, dir) catch return;
         defer files.freeList(self.gpa, entries);
+        const scan = if (self.only_markdown and !self.filtering) self.ensureScanner() else null;
         for (entries) |e| {
             var pbuf: [util.max_path]u16 = undefined;
             const full = files.join(dir, e.name, &pbuf) orelse continue;
+            if (e.dir and scan != null and self.knownEmpty(full) and !self.leadsToCurrent(full)) {
+                // Hidden; asked again in case Markdown arrived (then the tree is refreshed).
+                scan.?.push(self.gen, 0, full);
+                continue;
+            }
             const node = self.addNode(parent, full, e.name, e.dir) orelse return;
             node.lazy = e.dir;
+            if (e.dir) if (scan) |sc| sc.push(self.gen, 1, full);
         }
+    }
+
+    // ------------------------------------------------------------ only folders with Markdown
+
+    /// Turns "only folders with Markdown" on or off and reads the tree again.
+    pub fn setOnlyMarkdown(self: *FileTree, on: bool) void {
+        if (self.only_markdown == on) return;
+        self.only_markdown = on;
+        if (!on) self.forgetNoMarkdown();
+        self.refresh();
+    }
+
+    pub fn stopScanner(self: *FileTree) void {
+        if (self.scanner) |sc| sc.destroy();
+        self.scanner = null;
+    }
+
+    fn ensureScanner(self: *FileTree) ?*mdscan.Scanner {
+        if (self.scanner) |sc| return sc;
+        const p = self.platform orelse return null;
+        self.scanner = mdscan.Scanner.create(self.gpa, p, .{ .ctx = self, .func = onScanned }) catch null;
+        return self.scanner;
+    }
+
+    fn forgetNoMarkdown(self: *FileTree) void {
+        for (self.no_markdown.items) |p| self.gpa.free(p);
+        self.no_markdown.clearRetainingCapacity();
+    }
+
+    fn knownEmpty(self: *const FileTree, path: []const u16) bool {
+        for (self.no_markdown.items) |p| if (util.eqlPath(p, path)) return true;
+        return false;
+    }
+
+    /// The row showing `path`, if it's in the tree.
+    fn findNode(self: *FileTree, path: []const u16) ?*lt.TreeNode {
+        var parent: ?*lt.TreeNode = null;
+        while (true) {
+            var next: ?*lt.TreeNode = null;
+            for (self.tree.childrenOf(parent)) |n| {
+                const it = itemOf(n);
+                if (util.eqlPath(it.path, path)) return n;
+                if (it.dir and files.isUnder(path, it.path)) {
+                    next = n;
+                    break;
+                }
+            }
+            parent = next orelse return null;
+        }
+    }
+
+    /// The current document is in this folder (never hidden).
+    fn leadsToCurrent(self: *const FileTree, path: []const u16) bool {
+        return self.current_len > 0 and files.isUnder(self.current[0..self.current_len], path);
+    }
+
+    fn onScanned(ctx: *anyopaque, r: mdscan.Result) void {
+        const self: *FileTree = @ptrCast(@alignCast(ctx));
+        if (r.gen != self.gen or !self.only_markdown or self.filtering) return;
+        if (r.has_markdown) {
+            if (r.tag != 0) return;
+            // A hidden folder has Markdown now.
+            for (self.no_markdown.items, 0..) |p, i| if (util.eqlPath(p, r.path)) {
+                self.gpa.free(self.no_markdown.swapRemove(i));
+                break;
+            };
+            return self.refresh();
+        }
+        if (!self.knownEmpty(r.path)) {
+            const copy = self.gpa.dupeSentinel(u16, r.path, 0) catch return;
+            self.no_markdown.append(self.gpa, copy) catch self.gpa.free(copy);
+        }
+        if (r.tag == 0 or self.leadsToCurrent(r.path)) return;
+        // Looked up by path: it may have gone with a folder above it.
+        const node = self.findNode(r.path) orelse return;
+        // Never the selected row or a folder on the way to it.
+        if (self.tree.selected) |sel| {
+            var cur: ?*lt.TreeNode = sel;
+            while (cur) |c| : (cur = c.parent) if (c == node) return;
+        }
+        self.syncing = true;
+        defer self.syncing = false;
+        self.tree.remove(node);
     }
 
     /// Expands the folders down to the current document and selects it (no callback).
@@ -383,8 +492,7 @@ pub const FileTree = struct {
     fn applyFilter(self: *FileTree) void {
         self.syncing = true;
         defer self.syncing = false;
-        self.tree.clear();
-        self.freeItems();
+        self.clearTree();
         const index = self.index orelse return;
         index.ensure(5000);
         var q16: [256]u16 = undefined;

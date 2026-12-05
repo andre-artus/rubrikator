@@ -138,6 +138,8 @@ pub const App = struct {
     startup_ms: f64 = 0,
     /// A document was open when the window was first shown.
     timed_start: bool = false,
+    /// `build` finished (the widgets exist).
+    ui_built: bool = false,
     status_buf: [1024]u8 = undefined,
     title_buf: [1024]u8 = undefined,
 
@@ -147,6 +149,7 @@ pub const App = struct {
 
     /// After the Ui is destroyed.
     pub fn deinit(self: *App) void {
+        if (self.ui_built) self.file_tree.stopScanner();
         self.root_watch.stop();
         self.doc_watch.stop();
         if (self.recent) |r| r.destroy();
@@ -189,6 +192,8 @@ pub const App = struct {
         self.file_tree.on_root = .of(App, self, onFilesRoot);
         self.file_tree.index = &self.index;
         self.file_tree.memory = &self.expanded;
+        self.file_tree.platform = self.platform;
+        self.file_tree.only_markdown = self.saved.only_markdown;
         self.search_panel = try searchpanel.SearchPanel.create(gpa, self.platform);
         self.search_panel.index = &self.index;
         self.search_panel.on_jump = .of(App, self, onSearchJump);
@@ -234,6 +239,7 @@ pub const App = struct {
         self.updateWelcome();
         self.ui.setFocus(self.doc.widget());
         self.trace.mark("ui");
+        self.ui_built = true;
     }
 
     const welcome_text = "Open a Markdown file (Ctrl+O) or a folder (Ctrl+Shift+O).";
@@ -317,6 +323,8 @@ pub const App = struct {
         const fmenu = try view.addSubmenu("&Files");
         _ = try fmenu.add(.{ .text = "&Expand all", .icon = lt.icons.expand_all, .on_click = .of(App, self, cmdFilesExpand) });
         _ = try fmenu.add(.{ .text = "&Collapse all", .icon = lt.icons.collapse_all, .on_click = .of(App, self, cmdFilesCollapse) });
+        try fmenu.addSeparator();
+        _ = try fmenu.add(.{ .text = "Only folders with &Markdown", .checkable = true, .checked = self.saved.only_markdown, .on_click = .of(App, self, cmdOnlyMarkdown) });
         try view.addSeparator();
         const theme = try view.addSubmenu("&Theme");
         self.theme_items[0] = try theme.add(.{ .text = "&System", .checkable = true, .on_click = .of(App, self, cmdThemeSystem) });
@@ -783,6 +791,11 @@ pub const App = struct {
     }
     fn cmdFilesCollapse(self: *App, _: *lt.MenuItem) void {
         self.file_tree.collapseAll();
+    }
+    /// Hides folders with no Markdown beneath them (a background scan decides).
+    fn cmdOnlyMarkdown(self: *App, item: *lt.MenuItem) void {
+        self.saved.only_markdown = item.checked;
+        self.file_tree.setOnlyMarkdown(item.checked);
     }
 
     // ------------------------------------------------------------ warnings

@@ -12,4 +12,5 @@ test {
     _ = @import("shell.zig");
     _ = @import("settings.zig");
     _ = @import("expanded.zig");
+    _ = @import("mdscan.zig");
 }
