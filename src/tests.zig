@@ -11,4 +11,5 @@ test {
     _ = @import("recent.zig");
     _ = @import("shell.zig");
     _ = @import("settings.zig");
+    _ = @import("expanded.zig");
 }

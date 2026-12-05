@@ -12,6 +12,7 @@ const std = @import("std");
 const lt = @import("lattice");
 const w = @import("win32.zig");
 const files = @import("files.zig");
+const expanded = @import("expanded.zig");
 const util = @import("util.zig");
 
 /// What a node stands for (its `tag` points at one).
@@ -32,6 +33,8 @@ pub const FileTree = struct {
     index: ?*files.Index = null,
     /// The folders open before filtering (restored when the filter is cleared).
     saved_open: std.ArrayList([:0]u16) = .empty,
+    /// Remembers which folders were expanded under each top folder (the "remember" extra).
+    memory: ?*expanded.Store = null,
     filtering: bool = false,
     items: std.ArrayList(*Item) = .empty,
     /// The folder at the top of the tree (no trailing backslash, except "C:\").
@@ -117,9 +120,50 @@ pub const FileTree = struct {
     pub fn open(self: *FileTree, dir: []const u16) void {
         const p = files.trimSlash(dir);
         if (p.len == 0 or p.len >= self.dir.len) return;
+        self.rememberExpanded();
         @memcpy(self.dir[0..p.len], p);
         self.dir_len = p.len;
         self.rebuild();
+        self.restoreExpanded();
+    }
+
+    /// Puts what's expanded under the top folder in `memory` (before re-rooting, and when
+    /// the window closes).
+    pub fn rememberExpanded(self: *FileTree) void {
+        const m = self.memory orelse return;
+        if (!self.hasFolder() or self.filtering) return;
+        self.clearSaved();
+        self.saveOpen(null);
+        const paths: []const []const u16 = @ptrCast(self.saved_open.items);
+        m.remember(self.folder(), paths);
+        self.clearSaved();
+    }
+
+    /// Expands the folders `memory` has for the top folder.
+    fn restoreExpanded(self: *FileTree) void {
+        const m = self.memory orelse return;
+        if (self.filtering) return;
+        const r = m.lookup(self.folder()) orelse return;
+        self.clearSaved();
+        const root = self.folder();
+        for (r.rels.items) |rel| {
+            const sep: usize = if (root[root.len - 1] == '\\') 0 else 1;
+            const full = self.gpa.allocSentinel(u16, root.len + sep + rel.len, 0) catch break;
+            @memcpy(full[0..root.len], root);
+            if (sep == 1) full[root.len] = '\\';
+            @memcpy(full[root.len + sep ..], rel);
+            self.saved_open.append(self.gpa, full) catch {
+                self.gpa.free(full);
+                break;
+            };
+        }
+        {
+            self.syncing = true;
+            defer self.syncing = false;
+            self.restoreOpen(null);
+        }
+        self.clearSaved();
+        self.revealCurrent();
     }
 
     /// Shows the folder holding `file`: within the tree if it's under the top folder, else

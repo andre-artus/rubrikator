@@ -18,6 +18,7 @@ const searchpanel = @import("searchpanel.zig");
 const recent = @import("recent.zig");
 const shell = @import("shell.zig");
 const settings = @import("settings.zig");
+const expanded = @import("expanded.zig");
 
 pub const app_name = "rubrikator";
 
@@ -104,6 +105,8 @@ pub const App = struct {
     recent: ?*recent.Recent = null,
     /// Loaded at start, saved when the window closes.
     saved: settings.Settings = .{},
+    /// The folders expanded in the Files tree, per top folder.
+    expanded: expanded.Store = undefined,
     recent_button: *lt.Widget = undefined,
     /// Live reload: the Files folder (with its subfolders), and the document's folder when
     /// it isn't inside that one.
@@ -139,7 +142,7 @@ pub const App = struct {
     title_buf: [1024]u8 = undefined,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, platform: *lt.Platform) App {
-        return .{ .gpa = gpa, .io = io, .platform = platform };
+        return .{ .gpa = gpa, .io = io, .platform = platform, .expanded = .{ .gpa = gpa } };
     }
 
     /// After the Ui is destroyed.
@@ -147,18 +150,26 @@ pub const App = struct {
         self.root_watch.stop();
         self.doc_watch.stop();
         if (self.recent) |r| r.destroy();
+        self.expanded.deinit();
     }
 
     // ------------------------------------------------------------ building
 
-    pub fn build(self: *App, theme_mode: lt.ThemeMode) !void {
+    /// `theme_mode`: from the command line (--light/--dark), else the one last picked.
+    pub fn build(self: *App, theme_override: ?lt.ThemeMode) !void {
         const gpa = self.gpa;
         self.saved = .load();
         self.sidebar_shown = self.saved.sidebar;
+        self.expanded.load();
+        const theme_mode = theme_override orelse @as(lt.ThemeMode, switch (self.saved.theme) {
+            1 => .light,
+            2 => .dark,
+            else => .system,
+        });
         self.recent = try recent.Recent.create(gpa, welcome_text);
         self.recentList().on_open = .of(App, self, onRecentOpen);
         self.ui = try lt.Ui.create(gpa, self.platform, .{
-            .window = .{ .title = app_name, .width = 1100, .height = 760, .min_width = 480, .min_height = 320, .icon = 1, .accept_files = true },
+            .window = .{ .title = app_name, .width = 1100, .height = 760, .min_width = 480, .min_height = 320, .icon = 1, .accept_files = true, .placement = if (self.saved.placement) |pl| .{ .x = pl.x, .y = pl.y, .width = pl.width, .height = pl.height, .maximized = pl.maximized } else null },
             .theme_mode = theme_mode,
         });
 
@@ -176,6 +187,7 @@ pub const App = struct {
         self.file_tree.on_open = .of(App, self, onFileChosen);
         self.file_tree.on_root = .of(App, self, onFilesRoot);
         self.file_tree.index = &self.index;
+        self.file_tree.memory = &self.expanded;
         self.search_panel = try searchpanel.SearchPanel.create(gpa, self.platform);
         self.search_panel.index = &self.index;
         self.search_panel.on_jump = .of(App, self, onSearchJump);
@@ -186,6 +198,7 @@ pub const App = struct {
         } });
         self.doc = try DocView.create(self.platform, self.ui.theme.is_dark);
         self.doc.message = welcome_text;
+        if (self.saved.zoom != 100) self.doc.zoom(@as(f32, @floatFromInt(self.saved.zoom)) / 100);
         self.doc.on_change = .of(App, self, onDocChange);
         self.doc.on_scroll = .of(App, self, onDocScroll);
         self.doc.find_by_name = .{ .ctx = self, .func = findByName };
@@ -204,7 +217,7 @@ pub const App = struct {
         self.find_bar = try self.buildFindBar();
         self.doc.widget().layout.row = 2;
         const doc_pane = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .auto, .fill }, .children = &.{ self.warn_bar.widget(), self.find_bar, self.doc.widget(), self.recentList().widget() } });
-        self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = doc_pane.widget(), .position = 260, .min_first = 160, .min_second = 300 });
+        self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = doc_pane.widget(), .position = @floatFromInt(self.saved.sidebar_width), .min_first = 160, .min_second = 300 });
         self.split.widget().layout.row = 2;
 
         const root = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .auto, .fill, .auto }, .children = &.{ menu.widget(), tools, self.split.widget(), status_bar.widget() } });
@@ -527,7 +540,14 @@ pub const App = struct {
         self.saved.sidebar = self.sidebar_shown;
         self.saved.tab = @intCast(@min(self.tabs.selected, 2));
         self.saved.setFolder(self.file_tree.folder());
+        self.saved.sidebar_width = @intFromFloat(std.math.clamp(self.split.firstSize(), 120, 4000));
+        self.saved.zoom = @intFromFloat(std.math.clamp(@round(self.doc.res.zoom * 100), 50, 300));
+        if (self.ui.window) |win| if (win.placement()) |pl| {
+            self.saved.placement = .{ .x = pl.x, .y = pl.y, .width = pl.width, .height = pl.height, .maximized = pl.maximized };
+        };
         self.saved.save();
+        self.file_tree.rememberExpanded();
+        self.expanded.save();
     }
 
     /// Files dropped from Explorer: the first folder or Markdown file among them opens.
@@ -914,6 +934,12 @@ pub const App = struct {
     fn setThemeMode(self: *App, mode: lt.ThemeMode) void {
         self.ui.setThemeMode(mode);
         self.checkTheme(mode);
+        // Remembered (unlike --light / --dark, which last one run).
+        self.saved.theme = switch (mode) {
+            .system => 0,
+            .light => 1,
+            .dark => 2,
+        };
     }
     fn checkTheme(self: *App, mode: lt.ThemeMode) void {
         for (self.theme_items, [_]lt.ThemeMode{ .system, .light, .dark }) |it, m| {
@@ -1050,7 +1076,7 @@ pub fn main(init: std.process.Init) !void {
         app.trace.marks[0] = .{ .name = "entry", .ms = entry_ms };
         app.trace.n = 1;
     }
-    try app.build(args.theme orelse .system);
+    try app.build(args.theme);
     defer app.ui.destroy();
 
     if (args.path) |p| app.openPath(p) else app.openLastFolder();

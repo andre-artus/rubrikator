@@ -1,6 +1,7 @@
 //! What rubrikator remembers between runs, in HKCU\Software\rubrikator (the recent lists
-//! live there too, see recent.zig): the sidebar, its tab and the last folder. Missing or
-//! odd values fall back to the defaults.
+//! live there too, see recent.zig, and so do the expanded folders, see expanded.zig): the
+//! sidebar, its tab and width, the last folder, the window's place, the zoom and the
+//! theme. Missing or odd values fall back to the defaults.
 
 const std = @import("std");
 const w = @import("win32.zig");
@@ -16,12 +17,34 @@ pub const Settings = struct {
     /// The folder at the top of the Files tree when rubrikator closed (empty: none).
     folder: [util.max_path]u16 = undefined,
     folder_len: usize = 0,
+    /// The sidebar's width in DIPs.
+    sidebar_width: u32 = 260,
+    /// The document's zoom in percent (50..300).
+    zoom: u32 = 100,
+    /// 0 system, 1 light, 2 dark.
+    theme: u32 = 0,
+    /// The window's restored frame (screen pixels) and whether it was maximized.
+    placement: ?Placement = null,
+
+    pub const Placement = struct { x: i32, y: i32, width: i32, height: i32, maximized: bool };
 
     pub fn load() Settings {
         var s: Settings = .{};
         s.sidebar = getDword(L("Sidebar"), 1, 0, 1) != 0;
         s.tab = getDword(L("Tab"), s.tab, 0, 2);
         s.folder_len = getString(L("Folder"), &s.folder);
+        s.sidebar_width = getDword(L("SidebarWidth"), s.sidebar_width, 120, 4000);
+        s.zoom = getDword(L("Zoom"), s.zoom, 50, 300);
+        s.theme = getDword(L("Theme"), s.theme, 0, 2);
+        const width = getDword(L("WindowWidth"), 0, 200, 100_000);
+        const height = getDword(L("WindowHeight"), 0, 150, 100_000);
+        if (width > 0 and height > 0) s.placement = .{
+            .x = @bitCast(getDword(L("WindowX"), 0, 0, std.math.maxInt(u32))),
+            .y = @bitCast(getDword(L("WindowY"), 0, 0, std.math.maxInt(u32))),
+            .width = @intCast(width),
+            .height = @intCast(height),
+            .maximized = getDword(L("WindowMaximized"), 0, 0, 1) != 0,
+        };
         return s;
     }
 
@@ -29,6 +52,16 @@ pub const Settings = struct {
         setDword(L("Sidebar"), @intFromBool(s.sidebar));
         setDword(L("Tab"), s.tab);
         setString(L("Folder"), s.lastFolder());
+        setDword(L("SidebarWidth"), s.sidebar_width);
+        setDword(L("Zoom"), s.zoom);
+        setDword(L("Theme"), s.theme);
+        if (s.placement) |pl| {
+            setDword(L("WindowX"), @bitCast(pl.x));
+            setDword(L("WindowY"), @bitCast(pl.y));
+            setDword(L("WindowWidth"), @intCast(@max(pl.width, 0)));
+            setDword(L("WindowHeight"), @intCast(@max(pl.height, 0)));
+            setDword(L("WindowMaximized"), @intFromBool(pl.maximized));
+        }
     }
 
     pub fn lastFolder(s: *const Settings) []const u16 {
