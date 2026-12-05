@@ -1,5 +1,7 @@
-//! Tests that need no window: run with `zig build test`.
+//! Tests that need no window: run with `zig build test` (the renderer files have test
+//! binaries of their own, see build.zig).
 
 test {
     _ = @import("main.zig");
+    _ = @import("util.zig");
 }

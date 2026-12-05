@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="200" viewBox="0 0 480 200">
+  <style>
+    .box { fill: #ddf4ff; stroke: #0969da; stroke-width: 2; }
+    .label { font-family: sans-serif; font-size: 16px; fill: #1f2328; }
+    .small { font-size: 12px; fill: #57606a; }
+    #arrow-line { stroke: #cf222e; stroke-width: 3; marker-end: url(#head); }
+  </style>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/>
+    </marker>
+    <pattern id="dots" width="10" height="10" patternUnits="userSpaceOnUse">
+      <circle cx="5" cy="5" r="2" fill="#8250df"/>
+    </pattern>
+    <mask id="fade">
+      <linearGradient id="fadeg" x1="0" x2="1">
+        <stop offset="0" stop-color="white"/>
+        <stop offset="1" stop-color="black"/>
+      </linearGradient>
+      <rect x="300" y="30" width="160" height="140" fill="url(#fadeg)"/>
+    </mask>
+  </defs>
+  <rect class="box" x="20" y="30" width="160" height="60" rx="8"/>
+  <text class="label" x="100" y="66" text-anchor="middle">CSS + <tspan font-weight="bold">text</tspan></text>
+  <text class="label small" x="100" y="115" text-anchor="middle">a &lt;style&gt; sheet styles these</text>
+  <line id="arrow-line" x1="190" y1="60" x2="280" y2="60"/>
+  <rect x="300" y="30" width="160" height="140" fill="url(#dots)" mask="url(#fade)"/>
+  <text class="label small" x="380" y="190" text-anchor="middle">pattern faded by a mask</text>
+</svg>

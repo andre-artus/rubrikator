@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 220" width="420" height="220" style="color-scheme: light dark">
+  <rect width="420" height="220" rx="10" fill="light-dark(#ffffff, #171d26)" stroke="var(--diagram-grid, #d0d7de)" stroke-width="1.5"/>
+
+  <!-- Axes -->
+  <line x1="48" y1="180" x2="380" y2="180" stroke="light-dark(#6b7785, #8b949e)" stroke-width="1.5"/>
+  <line x1="48" y1="180" x2="48" y2="26" stroke="light-dark(#6b7785, #8b949e)" stroke-width="1.5"/>
+
+  <!-- Projection shaded triangle using host :root diagram fill variable -->
+  <polygon points="48,180 288,180 288,68" fill="var(--diagram-fill, #dcebf6)" fill-opacity="0.7"/>
+
+  <!-- Right-angle marker -->
+  <polyline points="274,180 274,166 288,166" fill="none" stroke="var(--accent, #1b5e8a)" stroke-width="1.4"/>
+
+  <!-- Vector u and its projection onto v -->
+  <line x1="48" y1="180" x2="288" y2="68" stroke="var(--accent, #1b5e8a)" stroke-width="2.6"/>
+  <circle cx="288" cy="68" r="4" fill="var(--accent, #1b5e8a)"/>
+
+  <line x1="48" y1="180" x2="288" y2="180" stroke="light-dark(#0f766e, #3fb950)" stroke-width="3"/>
+  <line x1="288" y1="68" x2="288" y2="180" stroke="var(--accent, #1b5e8a)" stroke-width="1.5" stroke-dasharray="5 4"/>
+
+  <!-- Labels in Cambria so math symbols and subscripts always match -->
+  <text x="155" y="108" font-family="Cambria, serif" font-size="16" font-style="italic" fill="var(--accent, #1b5e8a)">u</text>
+  <text x="160" y="202" font-family="Cambria, serif" font-size="15" fill="light-dark(#0f766e, #3fb950)">proj<tspan baseline-shift="sub" font-size="70%">v</tspan>(u)</text>
+  <text x="298" y="130" font-family="Cambria, serif" font-size="14" fill="light-dark(#52606d, #98a6b5)">u − proj<tspan baseline-shift="sub" font-size="70%">v</tspan>(u)</text>
+  <text x="366" y="198" font-family="Cambria, serif" font-size="15" font-style="italic" fill="light-dark(#52606d, #98a6b5)">v</text>
+</svg>

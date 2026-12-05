@@ -1,0 +1,74 @@
+/* Project stylesheet for samples/project/ — loaded automatically by rubrikator
+ * for every Markdown file in this folder and its subfolders (when opened as a folder).
+ */
+
+:root {
+    --accent: light-dark(#1b5e8a, #6cb6ff);
+    --accent-soft: light-dark(#e8f2f8, #192b3a);
+    --ink: light-dark(#1f262e, #dce3ea);
+    --paper: light-dark(#fbfaf7, #12161c);
+    --muted: light-dark(#52606d, #98a6b5);
+    --rule: light-dark(#d8dde3, #2c3540);
+    --code-bg: light-dark(#f1efe9, #1b222c);
+    --diagram-fill: light-dark(#dcebf6, #1f364d);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --diagram-grid: #2b3644;
+    }
+}
+
+@media (prefers-color-scheme: light) {
+    :root {
+        --diagram-grid: #d9e2ec;
+    }
+}
+
+body {
+    font-family: Cambria, Georgia, serif;
+    font-size: 16.5px;
+    line-height: 1.62;
+    max-width: 780px;
+    color: var(--ink);
+    background-color: var(--paper);
+}
+
+h1, h2, h3 {
+    font-family: "Segoe UI", sans-serif;
+    color: var(--accent);
+    font-weight: 600;
+}
+
+a {
+    color: var(--accent);
+}
+
+blockquote {
+    color: var(--muted);
+    border-color: var(--accent);
+}
+
+code {
+    background-color: var(--code-bg);
+}
+
+pre {
+    background-color: var(--code-bg);
+}
+
+table, th, td {
+    border-color: var(--rule);
+}
+
+th {
+    background-color: var(--accent-soft);
+}
+
+hr {
+    border-color: var(--rule);
+}
+
+math {
+    font-family: "Cambria Math";
+}

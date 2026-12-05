@@ -7,6 +7,9 @@
 const std = @import("std");
 const lt = @import("lattice");
 const w = @import("win32.zig");
+const util = @import("util.zig");
+const dm = @import("doc.zig");
+const DocView = @import("docview.zig").DocView;
 
 pub const app_name = "rubrikator";
 
@@ -68,11 +71,13 @@ pub const App = struct {
     status: *lt.Label = undefined,
     split: *lt.Splitter = undefined,
     tabs: *lt.TabView = undefined,
-    /// The document area (the welcome text until the renderer arrives).
-    doc_area: *lt.Widget = undefined,
+    doc: *DocView = undefined,
     sidebar_shown: bool = true,
-    trace: bool = false,
+    trace: Trace = .{},
+    /// When the first frame was drawn (ms since the process started).
+    startup_ms: f64 = 0,
     status_buf: [1024]u8 = undefined,
+    title_buf: [1024]u8 = undefined,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, platform: *lt.Platform) App {
         return .{ .gpa = gpa, .io = io, .platform = platform };
@@ -104,13 +109,21 @@ pub const App = struct {
             .{ .title = "Files", .icon = lt.icons.folder, .content = try placeholder(gpa, "No folder open") },
             .{ .title = "Search", .icon = lt.icons.search, .content = try placeholder(gpa, "Search the folder") },
         } });
-        self.doc_area = try placeholder(gpa, "Open a Markdown file (Ctrl+O) or a folder (Ctrl+Shift+O)");
-        self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = self.doc_area, .position = 260, .min_first = 160, .min_second = 300 });
+        self.doc = try DocView.create(self.platform, self.ui.theme.is_dark);
+        self.doc.message = welcome_text;
+        self.doc.on_change = .of(App, self, onDocChange);
+        self.doc.on_first_paint = .of(App, self, onFirstPaint);
+        self.split = try lt.Splitter.create(gpa, .{ .first = self.tabs.widget(), .second = self.doc.widget(), .position = 260, .min_first = 160, .min_second = 300 });
         self.split.widget().layout.row = 2;
 
         const root = try lt.Grid.create(gpa, .{ .rows = &.{ .auto, .auto, .fill, .auto }, .children = &.{ menu.widget(), tools, self.split.widget(), status_bar.widget() } });
         self.ui.setRoot(root.widget());
+        self.ui.on_theme_changed = .of(App, self, onThemeChanged);
+        self.ui.setFocus(self.doc.widget());
+        self.trace.mark("ui");
     }
+
+    const welcome_text = "Open a Markdown file (Ctrl+O) or a folder (Ctrl+Shift+O).";
 
     fn placeholder(gpa: std.mem.Allocator, text: []const u8) !*lt.Widget {
         const l = try lt.Label.create(gpa, .{ .text = text, .variant = .muted, .wrap = true, .layout = .{ .align_x = .center, .align_y = .center, .padding = .all(16) } });
@@ -126,6 +139,16 @@ pub const App = struct {
 
         const view = try bar.addMenu("&View");
         _ = try view.add(.{ .text = "&Sidebar", .shortcut = "Ctrl+B", .icon = lt.icons.sidebar, .checkable = true, .checked = self.sidebar_shown, .on_click = .of(App, self, cmdSidebar) });
+        try view.addSeparator();
+        _ = try view.add(.{ .text = "Zoom &in", .shortcut = "Ctrl+Plus", .icon = lt.icons.zoom_in, .on_click = .of(App, self, cmdZoomIn) });
+        _ = try view.add(.{ .text = "Zoom &out", .shortcut = "Ctrl+Minus", .icon = lt.icons.zoom_out, .on_click = .of(App, self, cmdZoomOut) });
+        _ = try view.add(.{ .text = "&Actual size", .shortcut = "Ctrl+0", .icon = lt.icons.fit, .on_click = .of(App, self, cmdZoomReset) });
+        try view.addSeparator();
+        const mode = try view.addSubmenu("&Markdown flavour");
+        _ = try mode.add(.{ .text = "&CommonMark", .shortcut = "Ctrl+1", .on_click = .of(App, self, cmdCommonMark) });
+        _ = try mode.add(.{ .text = "&GitHub", .shortcut = "Ctrl+2", .on_click = .of(App, self, cmdGitHub) });
+        _ = try mode.add(.{ .text = "&Obsidian", .shortcut = "Ctrl+3", .on_click = .of(App, self, cmdObsidian) });
+        _ = try view.add(.{ .text = "&Reload", .shortcut = "F5", .icon = lt.icons.refresh, .on_click = .of(App, self, cmdReload) });
         try view.addSeparator();
         const theme = try view.addSubmenu("&Theme");
         _ = try theme.add(.{ .text = "&System", .on_click = .of(App, self, cmdThemeSystem) });
@@ -190,7 +213,94 @@ pub const App = struct {
 
     /// Opens a file or a folder (relative paths are resolved).
     pub fn openPath(self: *App, path: []const u8) void {
-        self.setStatus("{s}", .{path});
+        var buf: [util.max_path]u16 = undefined;
+        const full = util.fullPath(path, &buf) orelse return self.setStatus("Can't open {s}", .{path});
+        if (util.isFolder(full)) return self.openFolder(full);
+        if (!util.exists(full)) return self.setStatus("{s} doesn't exist", .{path});
+        self.openFile(full);
+    }
+
+    /// Opens a folder: its README or index file, if it has one.
+    pub fn openFolder(self: *App, dir: []const u16) void {
+        self.doc.setRoot(dir);
+        var name: [util.max_path]u16 = undefined;
+        for ([_][]const u16{ w.L("\\README.md"), w.L("\\readme.md"), w.L("\\index.md") }) |leaf| {
+            if (dir.len + leaf.len >= name.len) break;
+            @memcpy(name[0..dir.len], dir);
+            @memcpy(name[dir.len..][0..leaf.len], leaf);
+            name[dir.len + leaf.len] = 0;
+            const z = name[0 .. dir.len + leaf.len :0];
+            if (util.exists(z)) return self.openFile(z);
+        }
+        self.doc.clear("Pick a Markdown file from the folder.");
+        var u8buf: [1024]u8 = undefined;
+        self.setStatus("{s}", .{util.utf16ToUtf8Buf(dir, &u8buf)});
+    }
+
+    pub fn openFile(self: *App, path: []const u16) void {
+        if (self.doc.loadFile(path, false)) {
+            self.trace.mark("file");
+            var u8buf: [1024]u8 = undefined;
+            self.setStatus("{s}", .{util.utf16ToUtf8Buf(path, &u8buf)});
+        } else {
+            var u8buf: [1024]u8 = undefined;
+            self.setStatus("Can't read {s}", .{util.utf16ToUtf8Buf(path, &u8buf)});
+        }
+    }
+
+    // ------------------------------------------------------------ document
+
+    fn onDocChange(self: *App, _: *DocView) void {
+        self.updateTitle();
+    }
+
+    fn onFirstPaint(self: *App, _: *DocView) void {
+        self.trace.mark("drawn");
+        self.startup_ms = util.msSinceProcessStart();
+        self.updateTitle();
+    }
+
+    fn onThemeChanged(self: *App, ui: *lt.Ui) void {
+        self.doc.setDark(ui.theme.is_dark);
+    }
+
+    /// "name — rubrikator · mode · timings" (with --trace: the startup marks and paint time).
+    fn updateTitle(self: *App) void {
+        const win = self.ui.window orelse return;
+        var name_buf: [512]u8 = undefined;
+        const shown = self.doc.docPath();
+        const name_start = if (std.mem.lastIndexOfScalar(u16, shown, '\\')) |i| i + 1 else 0;
+        const name = util.utf16ToUtf8Buf(shown[name_start..], &name_buf);
+        const sep: []const u8 = if (name.len > 0) " \u{2014} " else "";
+        var info_buf: [400]u8 = undefined;
+        const info: []const u8 = if (self.doc.doc == null) "" else if (self.trace.on)
+            self.trace.text(&info_buf, self.doc.paint_ms)
+        else
+            std.fmt.bufPrint(&info_buf, "  \u{00b7}  {s}  \u{00b7}  start {d:.1} ms, parse {d:.2} ms, layout {d:.1} ms", .{ self.doc.dialect.name(), self.startup_ms, self.doc.parse_ms, self.doc.layout_ms }) catch "";
+        const t = std.fmt.bufPrint(&self.title_buf, "{s}{s}" ++ app_name ++ "{s}", .{ name, sep, info }) catch app_name;
+        win.setTitle(t) catch {};
+    }
+
+    fn cmdZoomIn(self: *App, _: *lt.MenuItem) void {
+        self.doc.zoom(1.1);
+    }
+    fn cmdZoomOut(self: *App, _: *lt.MenuItem) void {
+        self.doc.zoom(1.0 / 1.1);
+    }
+    fn cmdZoomReset(self: *App, _: *lt.MenuItem) void {
+        self.doc.resetZoom();
+    }
+    fn cmdCommonMark(self: *App, _: *lt.MenuItem) void {
+        self.doc.setDialect(.commonmark);
+    }
+    fn cmdGitHub(self: *App, _: *lt.MenuItem) void {
+        self.doc.setDialect(.github);
+    }
+    fn cmdObsidian(self: *App, _: *lt.MenuItem) void {
+        self.doc.setDialect(.obsidian);
+    }
+    fn cmdReload(self: *App, _: *lt.MenuItem) void {
+        self.doc.reload();
     }
 
     fn cmdExit(self: *App, _: *lt.MenuItem) void {
@@ -207,6 +317,30 @@ pub const App = struct {
     }
     fn cmdThemeDark(self: *App, _: *lt.MenuItem) void {
         self.ui.setThemeMode(.dark);
+    }
+};
+
+/// `--trace`: when each startup step finished (ms since the process started), for the
+/// title bar.
+pub const Trace = struct {
+    on: bool = false,
+    marks: [12]Mark = undefined,
+    n: usize = 0,
+
+    const Mark = struct { name: []const u8, ms: f64 };
+
+    pub fn mark(t: *Trace, name: []const u8) void {
+        if (!t.on or t.n >= t.marks.len) return;
+        t.marks[t.n] = .{ .name = name, .ms = util.msSinceProcessStart() };
+        t.n += 1;
+    }
+
+    fn text(t: *const Trace, buf: []u8, paint_ms: f64) []const u8 {
+        var n: usize = 0;
+        n += (std.fmt.bufPrint(buf[n..], " | ", .{}) catch return "").len;
+        for (t.marks[0..t.n]) |m| n += (std.fmt.bufPrint(buf[n..], "{s} {d:.0}  ", .{ m.name, m.ms }) catch break).len;
+        n += (std.fmt.bufPrint(buf[n..], "| paint {d:.1} ms", .{paint_ms}) catch return buf[0..n]).len;
+        return buf[0..n];
     }
 };
 
@@ -254,6 +388,7 @@ pub const Args = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    const entry_ms = util.msSinceProcessStart();
     const gpa = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     const args = Args.parse(argv[1..]);
@@ -266,12 +401,18 @@ pub fn main(init: std.process.Init) !void {
 
     var app: App = .init(gpa, init.io, &platform);
     defer app.deinit();
-    app.trace = args.trace;
+    app.trace.on = args.trace;
+    if (args.trace) {
+        app.trace.marks[0] = .{ .name = "entry", .ms = entry_ms };
+        app.trace.n = 1;
+    }
     try app.build(args.theme orelse .system);
     defer app.ui.destroy();
 
     if (args.path) |p| app.openPath(p);
+    app.updateTitle();
     app.ui.show();
+    app.trace.mark("shown");
     platform.run();
 }
 

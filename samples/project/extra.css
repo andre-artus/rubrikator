@@ -1,0 +1,7 @@
+/* Extra per-document stylesheet layered on top of rubrikator.css via front matter `css:`. */
+
+:root {
+    --accent: light-dark(#6d3b8e, #c89ef2);
+    --accent-soft: light-dark(#f3ebf9, #291d35);
+    --diagram-fill: light-dark(#eadcf7, #342147);
+}

@@ -53,25 +53,40 @@ pub fn build(b: *std.Build) void {
 }
 
 /// One test binary per source file that has tests (as in mdview): the renderer's files are
-/// tested on their own, each with only the imports it needs.
+/// tested on their own, with the samples they read.
 fn addTests(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, lattice: *std.Build.Dependency, vellum: *std.Build.Dependency, qwire: *std.Build.Dependency) void {
-    const Spec = struct { file: []const u8, libs: []const []const u8 = &.{}, renderer: bool = false, lattice: bool = false };
+    const renderer_libs = &[_][]const u8{ "kernel32", "user32", "gdi32", "d2d1", "dwrite", "ole32", "advapi32", "shell32" };
+    const Spec = struct { file: []const u8, lattice: bool = false };
     const specs = [_]Spec{
-        .{ .file = "src/tests.zig", .lattice = true, .libs = &.{ "kernel32", "user32", "advapi32", "shell32" } },
+        .{ .file = "src/tests.zig", .lattice = true },
+        .{ .file = "src/doc.zig" },
+        .{ .file = "src/images.zig" },
+        .{ .file = "src/math.zig" },
+        .{ .file = "src/warnings.zig" },
+        .{ .file = "src/style.zig" },
+        .{ .file = "src/tasks.zig" },
+        .{ .file = "src/view.zig" },
+        .{ .file = "src/lightbox.zig" },
+    };
+    const samples = [_][2][]const u8{
+        .{ "handbook.md", "samples/handbook.md" },
+        .{ "sample_rubrikator.css", "samples/project/rubrikator.css" },
+        .{ "sample_extra.css", "samples/project/extra.css" },
+        .{ "sample_macros.tex", "samples/project/macros.tex" },
+        .{ "sample_extra_macros.tex", "samples/project/extra-macros.tex" },
     };
     for (specs) |s| {
         const m = b.createModule(.{ .root_source_file = b.path(s.file), .target = target, .optimize = optimize });
         if (s.lattice) m.addImport("lattice", lattice.module("lattice"));
-        if (s.renderer) {
-            m.addImport("vellum", vellum.module("vellum"));
-            m.addImport("qmath", qwire.module("math"));
-            m.addImport("qsvg", qwire.module("svg"));
-            m.addImport("qdraw", qwire.module("draw"));
-            m.addImport("qdiag", qwire.module("diag"));
-            m.addImport("qcss", qwire.module("css"));
-            m.addImport("qwin", qwire.module("win"));
-        }
-        for (s.libs) |lib| m.linkSystemLibrary(lib, .{});
+        m.addImport("vellum", vellum.module("vellum"));
+        m.addImport("qmath", qwire.module("math"));
+        m.addImport("qsvg", qwire.module("svg"));
+        m.addImport("qdraw", qwire.module("draw"));
+        m.addImport("qdiag", qwire.module("diag"));
+        m.addImport("qcss", qwire.module("css"));
+        m.addImport("qwin", qwire.module("win"));
+        for (samples) |sm| m.addAnonymousImport(sm[0], .{ .root_source_file = b.path(sm[1]) });
+        for (renderer_libs) |lib| m.linkSystemLibrary(lib, .{});
         step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
 }

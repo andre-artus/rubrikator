@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="90">
+  <rect x="5" y="5" width="310" height="80" rx="10" fill="#fff8c5" stroke="#9a6700" stroke-width="2"/>
+  <circle cx="45" cy="45" r="20" fill="#9a6700"/>
+  <text x="80" y="52" font-family="Segoe UI" font-size="20" fill="#1f2328">A label in &lt;text&gt;</text>
+</svg>

@@ -1,0 +1,27 @@
+% Project-wide LaTeX math macros for samples/project/
+% Loaded automatically by rubrikator for documents in this folder and its subfolders.
+% Non-macro preamble lines (such as \usepackage) are safely ignored.
+\usepackage{amsmath}
+
+% Number sets
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\C}{\mathbb{C}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\Z}{\mathbb{Z}}
+
+% Vectors, norms, and inner products (including a multi-line definition)
+\newcommand{\vecb}[1]{\mathbf{#1}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\ip}[2]{
+  \left\langle #1, #2 \right\rangle
+}
+
+% Derivatives with optional order
+\newcommand{\dv}[3][]{\frac{d^{#1} #2}{d #3^{#1}}}
+\newcommand{\pdv}[2]{\frac{\partial #1}{\partial #2}}
+
+% Operators
+\DeclareMathOperator{\Tr}{Tr}
+\DeclareMathOperator{\rank}{rank}
+\DeclareMathOperator{\proj}{proj}
+\DeclareMathOperator*{\argmin}{arg\,min}

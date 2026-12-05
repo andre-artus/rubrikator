@@ -1,4 +1,4 @@
-//! Minimal hand-written Win32 bindings: only what mdview uses.
+//! Minimal hand-written Win32 bindings: only what rubrikator uses.
 
 pub const BOOL = i32;
 pub const TRUE: BOOL = 1;
