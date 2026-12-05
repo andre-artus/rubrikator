@@ -1475,6 +1475,32 @@ pub const DocView = struct {
         if (r.y < top or r.y + r.h > bottom) self.scrollTo(r.y - self.viewH() / 3);
     }
 
+    /// Goes to a search result: the match of `query` nearest `byte_offset` in the source
+    /// (the text around it tells repeats apart), selected and scrolled a third down the view.
+    pub fn jumpToSourceMatch(self: *DocView, byte_offset: u32, query: []const u16, before: []const u16, after: []const u16) void {
+        const d = self.doc orelse return;
+        if (!self.laidOut()) self.relayout();
+        const res = d.resolveMatchAtSourceOffset(gpa, byte_offset, query, before, after);
+        self.expand_hist.clear();
+        self.caret_x = null;
+        if (res.span) |m| {
+            self.sel_a = m.start;
+            self.sel_b = m.start + m.len;
+            if (self.caret_browsing) {
+                self.caret_pos = self.sel_b;
+                self.caret_active = true;
+            } else self.hideCaret();
+            self.v.ensurePos(&self.res, d, &self.imgs, m.start);
+            self.v.revealX(d, m);
+            if (self.v.rangeTop(d, m)) |r| {
+                self.scrollTo(r.y - self.viewH() / 3);
+            } else if (res.block) |bi| if (bi < self.v.items.len) self.scrollTo(self.v.items[bi].y - theme.margin / 2);
+        } else if (res.block) |bi| {
+            if (bi < self.v.items.len) self.scrollTo(self.v.items[bi].y - theme.margin / 2);
+        }
+        self.base.invalidate();
+    }
+
     // ------------------------------------------------------------ history
 
     fn currentPlace(self: *const DocView) ?view.Place {

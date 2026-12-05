@@ -14,6 +14,7 @@ const warnbar = @import("warnbar.zig");
 const contents = @import("contents.zig");
 const files = @import("files.zig");
 const filetree = @import("filetree.zig");
+const searchpanel = @import("searchpanel.zig");
 
 pub const app_name = "rubrikator";
 
@@ -79,6 +80,7 @@ pub const App = struct {
     warn_bar: *warnbar.Bar = undefined,
     contents: *contents.Contents = undefined,
     file_tree: *filetree.FileTree = undefined,
+    search_panel: *searchpanel.SearchPanel = undefined,
     /// Every Markdown file under the folder at the top of the Files tree (wiki links).
     index: files.Index = .{},
     /// The document the contents were built for (rebuilt when it changes).
@@ -134,10 +136,13 @@ pub const App = struct {
         self.file_tree.on_open = .of(App, self, onFileChosen);
         self.file_tree.on_root = .of(App, self, onFilesRoot);
         self.file_tree.index = &self.index;
+        self.search_panel = try searchpanel.SearchPanel.create(gpa, self.platform);
+        self.search_panel.index = &self.index;
+        self.search_panel.on_jump = .of(App, self, onSearchJump);
         self.tabs = try lt.TabView.create(gpa, .{ .pages = &.{
             .{ .title = "Contents", .icon = lt.icons.contents, .content = self.contents.widget() },
             .{ .title = "Files", .icon = lt.icons.folder, .content = self.file_tree.widget() },
-            .{ .title = "Search", .icon = lt.icons.search, .content = try placeholder(gpa, "Search the folder") },
+            .{ .title = "Search", .icon = lt.icons.search, .content = self.search_panel.widget() },
         } });
         self.doc = try DocView.create(self.platform, self.ui.theme.is_dark);
         self.doc.message = welcome_text;
@@ -202,11 +207,6 @@ pub const App = struct {
         return bar.widget();
     }
 
-    fn placeholder(gpa: std.mem.Allocator, text: []const u8) !*lt.Widget {
-        const l = try lt.Label.create(gpa, .{ .text = text, .variant = .muted, .wrap = true, .layout = .{ .align_x = .center, .align_y = .center, .padding = .all(16) } });
-        return l.widget();
-    }
-
     fn buildMenus(self: *App, bar: *lt.MenuBar) !void {
         const file = try bar.addMenu("&File");
         _ = try file.add(.{ .text = "&Open file…", .shortcut = "Ctrl+O", .icon = lt.icons.open, .on_click = .of(App, self, cmdOpenFile) });
@@ -262,6 +262,7 @@ pub const App = struct {
         _ = try go.add(.{ .text = "&Forward", .shortcut = "Alt+Right", .icon = lt.icons.forward, .on_click = .of(App, self, cmdForward) });
         _ = try go.add(.{ .text = "&Up a folder", .shortcut = "Alt+Up", .icon = lt.icons.up, .on_click = .of(App, self, cmdUp) });
         _ = try go.add(.{ .text = "Filter &files…", .shortcut = "Ctrl+P", .icon = lt.icons.filter, .on_click = .of(App, self, cmdFilterFiles) });
+        _ = try go.add(.{ .text = "&Search the folder…", .shortcut = "Ctrl+Shift+F", .icon = lt.icons.search, .on_click = .of(App, self, cmdSearchFolder) });
 
         const help = try bar.addMenu("&Help");
         _ = try help.add(.{ .text = "&Command line…", .icon = lt.icons.help, .on_click = .of(App, self, cmdUsage) });
@@ -420,6 +421,15 @@ pub const App = struct {
             },
             .key_down => |k| {
                 if (k.key == .escape and in.within(self.find_bar)) return self.closeFind();
+                if (in.within(self.search_panel.box.widget())) switch (k.key) {
+                    .up => return self.search_panel.moveSelection(-1),
+                    .down => return self.search_panel.moveSelection(1),
+                    .escape => {
+                        if (!self.search_panel.clearQuery()) self.ui.setFocus(self.doc.widget());
+                        return;
+                    },
+                    else => {},
+                };
                 if (in.within(self.file_tree.filter_box.widget())) switch (k.key) {
                     .up => return self.file_tree.moveSelection(-1),
                     .down => return self.file_tree.moveSelection(1),
@@ -509,6 +519,7 @@ pub const App = struct {
     fn setRoot(self: *App, dir: []const u16) void {
         self.doc.setRoot(dir);
         self.index.setRoot(dir);
+        self.search_panel.rerun();
     }
 
     fn onFilesRoot(self: *App, t: *filetree.FileTree) void {
@@ -528,6 +539,29 @@ pub const App = struct {
         @memcpy(buf[0..p.len], p);
         buf[p.len] = 0;
         return buf[0..p.len :0];
+    }
+
+    /// Ctrl+Shift+F: the Search tab, the selection (a short one, on one line) as the query.
+    fn cmdSearchFolder(self: *App, _: *lt.MenuItem) void {
+        if (!self.sidebar_shown) self.showSidebar(true);
+        self.tabs.select(2);
+        var prefill: ?[]const u8 = null;
+        const sel = if (self.doc.hasSelection()) self.doc.selectedText(self.gpa) else null;
+        defer if (sel) |t| self.gpa.free(t);
+        if (sel) |t| {
+            const trimmed = std.mem.trim(u8, t, " \t");
+            if (trimmed.len > 0 and trimmed.len <= 120 and std.mem.indexOfAny(u8, trimmed, "\r\n\t") == null) prefill = trimmed;
+        }
+        self.search_panel.focus(self.ui, prefill);
+    }
+
+    fn onSearchJump(self: *App, p: *searchpanel.SearchPanel) void {
+        const j = p.jump;
+        self.doc.pushHistory();
+        if (!util.eqlPath(j.path, self.doc.docPath())) {
+            if (!self.doc.loadFile(j.path, false)) return self.setStatus("Can't read the file", .{});
+        }
+        self.doc.jumpToSourceMatch(j.byte_offset, j.query, j.before, j.after);
     }
 
     /// Ctrl+P: the Files tab's filter box.

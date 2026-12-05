@@ -6,4 +6,5 @@ test {
     _ = @import("util.zig");
     _ = @import("contents.zig");
     _ = @import("files.zig");
+    _ = @import("search.zig");
 }
