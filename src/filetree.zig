@@ -159,6 +159,23 @@ pub const FileTree = struct {
         self.revealCurrent();
     }
 
+    /// Reads the folders again after a change on disk, keeping what was expanded (and the
+    /// filter's matches, which come from the index, while filtering).
+    pub fn refresh(self: *FileTree) void {
+        if (!self.hasFolder()) return;
+        if (self.filtering) return self.applyFilter();
+        self.clearSaved();
+        self.saveOpen(null);
+        self.rebuild();
+        {
+            self.syncing = true;
+            defer self.syncing = false;
+            self.restoreOpen(null);
+        }
+        self.clearSaved();
+        self.revealCurrent();
+    }
+
     fn addNode(self: *FileTree, parent: ?*lt.TreeNode, path: []const u16, name: []const u16, dir: bool) ?*lt.TreeNode {
         const item = self.gpa.create(Item) catch return null;
         item.* = .{ .path = self.gpa.dupeSentinel(u16, path, 0) catch {

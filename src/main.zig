@@ -84,6 +84,10 @@ pub const App = struct {
     search_panel: *searchpanel.SearchPanel = undefined,
     recent: ?*recent.Recent = null,
     recent_button: *lt.Widget = undefined,
+    /// Live reload: the Files folder (with its subfolders), and the document's folder when
+    /// it isn't inside that one.
+    root_watch: Watch = .{},
+    doc_watch: Watch = .{},
     /// Every Markdown file under the folder at the top of the Files tree (wiki links).
     index: files.Index = .{},
     /// The document the contents were built for (rebuilt when it changes).
@@ -117,6 +121,8 @@ pub const App = struct {
 
     /// After the Ui is destroyed.
     pub fn deinit(self: *App) void {
+        self.root_watch.stop();
+        self.doc_watch.stop();
         if (self.recent) |r| r.destroy();
     }
 
@@ -363,6 +369,7 @@ pub const App = struct {
     pub fn openFolder(self: *App, dir: []const u16) void {
         self.setRoot(dir);
         self.file_tree.open(dir);
+        self.syncWatches();
         self.recentList().record(.folder, dir);
         self.updateWelcome();
         var name: [util.max_path]u16 = undefined;
@@ -405,6 +412,7 @@ pub const App = struct {
             self.setStatus("{s}", .{util.utf16ToUtf8Buf(d.docPath(), &u8buf)});
             self.file_tree.showFile(d.docPath());
             self.recentList().record(.file, d.docPath());
+            self.syncWatches();
         }
         self.updateWelcome();
     }
@@ -584,6 +592,36 @@ pub const App = struct {
 
     fn onFilesRoot(self: *App, t: *filetree.FileTree) void {
         self.setRoot(t.folder());
+        self.syncWatches();
+    }
+
+    // ------------------------------------------------------------ live reload
+
+    /// Watches the Files folder and, if the document is outside it, the document's folder.
+    fn syncWatches(self: *App) void {
+        const root = self.file_tree.folder();
+        // A whole drive with its subfolders changes all the time: only its top level.
+        self.root_watch.set(self.platform, root, .{ .subtree = root.len > 3, .debounce_ms = 200 }, .of(App, self, onRootChanged));
+        const doc = self.doc.docPath();
+        const dir = if (std.mem.lastIndexOfScalar(u16, doc, '\\')) |i| doc[0..if (i == 2) 3 else i] else doc[0..0];
+        const inside = root.len > 0 and util.isUnder(dir, root) and (root.len > 3 or util.eqlPath(dir, root));
+        self.doc_watch.set(self.platform, if (inside) dir[0..0] else dir, .{ .debounce_ms = 200 }, .of(App, self, onDocFolderChanged));
+    }
+
+    fn onRootChanged(self: *App) void {
+        self.index.invalidate();
+        self.file_tree.refresh();
+        self.search_panel.rerun();
+        self.reloadIfChanged();
+    }
+
+    fn onDocFolderChanged(self: *App) void {
+        self.reloadIfChanged();
+    }
+
+    /// The document, a stylesheet or macro file it uses, or one of its images changed.
+    fn reloadIfChanged(self: *App) void {
+        if (self.doc.changedOnDisk()) self.doc.reload();
     }
 
     fn onFileChosen(self: *App, t: *filetree.FileTree) void {
@@ -807,6 +845,35 @@ pub const App = struct {
     }
     fn cmdThemeDark(self: *App, _: *lt.MenuItem) void {
         self.ui.setThemeMode(.dark);
+    }
+};
+
+/// One folder watched for live reload (Platform.watchDirectory), replaced when the folder
+/// changes.
+const Watch = struct {
+    dw: ?*lt.DirWatch = null,
+    path: [util.max_path]u16 = undefined,
+    len: usize = 0,
+    subtree: bool = false,
+
+    /// Watches `dir` (nothing when empty); keeps the current watch if it's the same.
+    fn set(self: *Watch, platform: *lt.Platform, dir: []const u16, opts: lt.DirWatchOptions, task: lt.Task) void {
+        if (self.dw != null and self.subtree == opts.subtree and util.eqlPath(dir, self.path[0..self.len])) return;
+        self.stop();
+        if (dir.len == 0 or dir.len >= self.path.len) return;
+        var buf: [util.max_path * 3]u8 = undefined;
+        const utf8 = util.utf16ToUtf8Buf(dir, &buf);
+        self.dw = platform.watchDirectory(utf8, opts, task) catch null;
+        if (self.dw == null) return;
+        @memcpy(self.path[0..dir.len], dir);
+        self.len = dir.len;
+        self.subtree = opts.subtree;
+    }
+
+    fn stop(self: *Watch) void {
+        if (self.dw) |d| d.destroy();
+        self.dw = null;
+        self.len = 0;
     }
 };
 
