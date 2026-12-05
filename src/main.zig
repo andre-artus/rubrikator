@@ -16,6 +16,7 @@ const files = @import("files.zig");
 const filetree = @import("filetree.zig");
 const searchpanel = @import("searchpanel.zig");
 const recent = @import("recent.zig");
+const shell = @import("shell.zig");
 
 pub const app_name = "rubrikator";
 
@@ -64,6 +65,23 @@ fn showUsage(platform: *lt.Platform) void {
         }
     }
     _ = platform.messageBox(null, .{ .title = app_name, .text = comptime usageText("\n"), .icon = .info });
+}
+
+/// Adds rubrikator to Explorer or removes it, and says how that went. False on failure.
+fn registerShell(platform: *lt.Platform, owner: ?*lt.Window, what: enum { register, unregister }) bool {
+    switch (what) {
+        .register => if (shell.register()) |err| {
+            _ = platform.messageBox(owner, .{ .title = app_name, .text = err, .icon = .warning });
+            return false;
+        } else {
+            _ = platform.messageBox(owner, .{ .title = app_name, .text = shell.registered_text, .icon = .info });
+        },
+        .unregister => {
+            shell.unregister();
+            _ = platform.messageBox(owner, .{ .title = app_name, .text = shell.unregistered_text, .icon = .info });
+        },
+    }
+    return true;
 }
 
 /// What the side panel shows.
@@ -292,6 +310,9 @@ pub const App = struct {
 
         const help = try bar.addMenu("&Help");
         _ = try help.add(.{ .text = "&Command line…", .icon = lt.icons.help, .on_click = .of(App, self, cmdUsage) });
+        try help.addSeparator();
+        _ = try help.add(.{ .text = "&Register with Explorer", .on_click = .of(App, self, cmdRegister) });
+        _ = try help.add(.{ .text = "&Unregister from Explorer", .on_click = .of(App, self, cmdUnregister) });
     }
 
     fn buildToolBar(self: *App) !*lt.Widget {
@@ -852,6 +873,13 @@ pub const App = struct {
     fn cmdExit(self: *App, _: *lt.MenuItem) void {
         if (self.ui.window) |win| win.close();
     }
+    /// Help > Register / Unregister: the same as --register / --unregister.
+    fn cmdRegister(self: *App, _: *lt.MenuItem) void {
+        _ = registerShell(self.platform, self.ui.window, .register);
+    }
+    fn cmdUnregister(self: *App, _: *lt.MenuItem) void {
+        _ = registerShell(self.platform, self.ui.window, .unregister);
+    }
     fn cmdUsage(self: *App, _: *lt.MenuItem) void {
         _ = self.platform.messageBox(self.ui.window, .{ .title = app_name, .text = comptime usageText("\n"), .icon = .info });
     }
@@ -983,6 +1011,10 @@ pub fn main(init: std.process.Init) !void {
     defer platform.deinit();
 
     if (args.help) return showUsage(&platform);
+    if (args.shell != .none) {
+        if (!registerShell(&platform, null, if (args.shell == .register) .register else .unregister)) std.process.exit(1);
+        return;
+    }
 
     var app: App = .init(gpa, init.io, &platform);
     defer app.deinit();

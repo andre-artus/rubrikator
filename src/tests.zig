@@ -9,4 +9,5 @@ test {
     _ = @import("search.zig");
     _ = @import("mru.zig");
     _ = @import("recent.zig");
+    _ = @import("shell.zig");
 }
