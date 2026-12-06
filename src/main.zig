@@ -1317,7 +1317,7 @@ pub fn main(init: std.process.Init) !void {
     const args = Args.parse(argv[1..]);
 
     var platform: lt.Platform = undefined;
-    try platform.init(gpa, .{ .software = args.software });
+    try platform.init(gpa, init.io, .{ .software = args.software });
     defer platform.deinit();
 
     if (args.help) return showUsage(&platform);
