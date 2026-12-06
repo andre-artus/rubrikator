@@ -1,6 +1,6 @@
 //! The folder side of the Files tab, without UI: listing a folder (subfolders, then Markdown
 //! files, in Explorer's order), and an index of every Markdown file under the opened folder
-//! for wiki links, Expand all and the Ctrl+P filter (`scoreMatch`). Ported from mdview.
+//! for wiki links, Expand all and the Ctrl+P filter (`scoreMatch`).
 
 const std = @import("std");
 const w = @import("win32.zig");

@@ -2,7 +2,7 @@
 
 rubrikator is for reading and writing technical Markdown on Windows. When something is wrong, the fix belongs in
 the source (the Markdown, the SVG, the formula, the stylesheet), so the viewer doesn't quietly paper over
-problems. These are mdview's principles, which rubrikator keeps, plus how its chrome is built.
+problems. This document describes rubrikator's design principles and how its chrome and renderer fit together.
 
 ## 1. Native, fast, small, no web view
 
@@ -11,11 +11,11 @@ problems. These are mdview's principles, which rubrikator keeps, plus how its ch
   and context menus are lattice controls (`../lattice`). A missing control or feature is added to lattice,
   with tests and docs, and not hand-drawn in the app. Recent examples: the TreeView's expand all / collapse all,
   `Menu.clear`, a Splitter pane that can hide, and TreeView's `context_click`.
-- **The document is one control.** mdview's renderer is copied into `src/` and wrapped in `DocView`, a lattice
+- **The document is one control.** The document renderer lives in `src/` and is wrapped in `DocView`, a lattice
   custom widget that draws through lattice's Direct2D device context.
 - **Speed without shortcuts.** Lazy layout and background decoding keep large documents and diagram-heavy books
-  responsive, without dropping anything the document says. Searching and the "only folders with Markdown" scan
-  run on worker threads with budgets.
+  responsive, without dropping anything the document says. Searching, image/SVG decoding and the "only folders
+  with Markdown" scan run on background `std.Io` workers with budgets.
 - **Thin integration.** rubrikator owns navigation, layout and the user experience. Markdown parsing lives in
   `vellum` (`../vellum`); SVG, math and CSS live in `qwire` (`../qwire`).
 

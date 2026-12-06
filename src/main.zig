@@ -1,6 +1,6 @@
 //! rubrikator: a Markdown viewer for Windows. The window, menus, side panels and trees are
-//! lattice controls; the document is drawn by the renderer in `docview.zig` and the files it
-//! uses (copied from mdview).
+//! lattice controls; the document is drawn by the renderer in `docview.zig` and its
+//! supporting modules.
 //!
 //!     rubrikator [options] [file.md | folder]
 
@@ -610,7 +610,7 @@ pub const App = struct {
                     else => {},
                 };
                 if (k.key == .escape and self.warn_bar.close()) return;
-                // Esc with nothing left to close or clear closes the window (as in mdview).
+                // Esc with nothing left to close or clear closes the window.
                 if (k.key == .escape and !(k.mods.ctrl or k.mods.alt or k.mods.shift) and in.within(self.doc.widget())) {
                     if (self.ui.window) |win| win.close();
                 }

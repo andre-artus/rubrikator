@@ -1,5 +1,5 @@
 //! rubrikator: a Markdown viewer for Windows, built on lattice (window, menus, trees) with
-//! mdview's document renderer (vellum for Markdown; qwire for math, SVG and CSS).
+//! a Direct2D/DirectWrite document renderer (vellum for Markdown; qwire for math, SVG and CSS).
 //!
 //!     zig build run -- D:\notes            (a folder)
 //!     zig build run -- D:\notes\README.md  (a file)
@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     addTests(b, test_step, target, optimize, lattice, vellum, qwire);
 }
 
-/// One test binary per source file that has tests (as in mdview): the renderer's files are
+/// One test binary per source file that has tests: the renderer's files are
 /// tested on their own, with the samples they read.
 fn addTests(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, lattice: *std.Build.Dependency, vellum: *std.Build.Dependency, qwire: *std.Build.Dependency) void {
     const renderer_libs = &[_][]const u8{ "kernel32", "user32", "gdi32", "d2d1", "dwrite", "ole32", "advapi32", "shell32" };

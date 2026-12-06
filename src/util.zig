@@ -1,6 +1,6 @@
 //! Small helpers shared by the document control and the app: reading files (UTF-8, or
 //! UTF-16 with a BOM), file times, UTF-8/UTF-16 conversion of paths, and timing. Paths are
-//! UTF-16 inside the renderer (as in mdview) and UTF-8 in lattice; these convert between.
+//! UTF-16 inside the Win32-backed renderer and UTF-8 in lattice; these convert between.
 
 const std = @import("std");
 const w = @import("win32.zig");

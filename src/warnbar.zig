@@ -1,6 +1,6 @@
 //! The warning bar above the document: everything the renderer couldn't do as written
-//! (bad UTF-8, Markdown, math, SVG, CSS and font problems, checkbox write errors), as in
-//! mdview. Collapsed, it shows a one-line summary with Copy, and Go to (one problem) or
+//! (bad UTF-8, Markdown, math, SVG, CSS and font problems, checkbox write errors).
+//! Collapsed, it shows a one-line summary with Copy, and Go to (one problem) or
 //! Details (several). Details opens a list with a row per problem, repeats counted; a click
 //! on a row goes to where it is, right-click or Ctrl+C copies rows with full paths.
 

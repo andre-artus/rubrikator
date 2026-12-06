@@ -1,6 +1,6 @@
 //! Full-text search across the opened folder, without UI: the search and snippet engine
 //! and a cancellable background worker (a generation counter; results are handed back
-//! through `Notify`, which posts them to the UI thread). Ported from mdview; the Search tab
+//! through `Notify`, which posts them to the UI thread). The Search tab
 //! (`searchpanel.zig`) shows the results in a tree.
 
 const std = @import("std");

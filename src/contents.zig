@@ -70,7 +70,7 @@ pub const Contents = struct {
     }
 
     /// Rebuilds the tree for a (new or reloaded) document; null clears it. Every level
-    /// starts expanded, as mdview's flat list showed everything.
+    /// starts expanded so every heading is visible immediately.
     pub fn build(self: *Contents, doc: ?*const dm.Doc) void {
         // Filtering the same document keeps a heading pinned by a jump.
         const pinned: ?usize = if (doc != null and doc == self.doc) if (self.pin) |p| self.nodes.items[p].tag else null else null;

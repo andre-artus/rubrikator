@@ -1,5 +1,5 @@
-//! DocView: the Markdown document as one lattice control. It owns the renderer copied from
-//! mdview (the parsed document, its layout, images, styles and math) and draws it with
+//! DocView: the Markdown document as one lattice control. It owns the document renderer
+//! (the parsed document, its layout, images, styles and math) and draws it with
 //! Direct2D straight onto lattice's device context (`Canvas.native`), under lattice's
 //! transform. A lattice ScrollBar scrolls it; widget timers drive the background layout of
 //! large documents.

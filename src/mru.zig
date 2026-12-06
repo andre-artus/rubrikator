@@ -1,5 +1,5 @@
 //! Recent folders and files (12 of each, most recent first), kept in HKCU as newline-
-//! separated paths. Ported from mdview without its UI: the app shows them in the File menu,
+//! separated paths. Storage only: the app shows them in the File menu,
 //! the toolbar's Recent menu and the welcome screen.
 
 const std = @import("std");

@@ -1,18 +1,17 @@
 # rubrikator
 
-A native Markdown viewer for Windows, and mdview's successor. The window, menus, toolbar, side panels and trees are
-[lattice](../lattice) controls. The document is drawn by mdview's renderer (copied into `src/`): Markdown parsing
-by `vellum`, and LaTeX math, SVG and CSS by `qwire`, all on Direct2D/DirectWrite. No web view and no embedded
-fonts. The name's misspelling is intentional.
+A native Markdown viewer for Windows. The window, menus, toolbar, side panels and trees are
+[lattice](../lattice) controls. The document is drawn by a built-in Direct2D/DirectWrite renderer in `src/`:
+Markdown parsing by `vellum`, and LaTeX math, SVG and CSS by `qwire`. No web view and no embedded fonts.
+The name's misspelling is intentional.
 
-What it adds to mdview:
-- **Files** is a tree of folders and Markdown files, not one folder at a time.
-- **Contents** is a tree nested by heading level.
-- Both trees have **Expand all** and **Collapse all**, as commands with shortcuts, menu items and toolbar buttons.
-- Both trees have a **filter box**.
-- The Files tree can hide **folders with no Markdown** in them.
-- Every panel has a **right-click menu**.
-- More is remembered between runs: expanded folders, window placement, zoom, sidebar width and theme.
+Highlights:
+- **Files** is a lazy-loaded tree of folders and Markdown files with a live **filter box** and an option to hide **folders with no Markdown**.
+- **Contents** is a heading tree nested by level, synced to scroll position, with its own **filter box**.
+- Both trees have **Expand all** and **Collapse all** (shortcuts, menu items and toolbar buttons) and **right-click menus**.
+- **Search** runs full-text search across the opened folder in the background, grouped by file with highlighted snippets.
+- **Document** supports links (including relative local folder links), images, LaTeX math, inline/block SVG with a vector lightbox, callouts, footnotes, task checkboxes, project CSS (`rubrikator.css`) and LaTeX macros (`macros.tex`), plus a warning bar for every fallback or source error.
+- Session state is remembered between runs: expanded folders, window placement, zoom, sidebar tab and width, recent folders/files and theme.
 
 Design principles (source first, warnings, installed fonts, project styling): [docs/principles.md](docs/principles.md).
 
@@ -67,25 +66,27 @@ rubrikator.exe --help           # or -h, /?
 | Esc | Close the lightbox, find strip or warnings drawer, clear a filter, else close the window |
 | Ctrl+F4, Alt+F4 | Close |
 
-**Files.** A tree rooted at the opened folder. Folders fill in as they expand, then show their Markdown files, in
-Explorer's order. The current document is revealed and selected. Changes on disk show up as they happen, keeping
-what was expanded. Up (Alt+↑) re-roots the tree at the parent folder. View ▸ Files ▸ Only folders with Markdown hides
-folders with no Markdown beneath them; a background scan decides, looking at up to 4000 folders per folder. The
-filter box (Ctrl+P) shows the best matches from the folder's index, with their folders, all expanded. Right-click a
-row for Open, Open in Explorer, Copy path, and Expand / Collapse all below.
+**Files.** A tree rooted at the opened folder. Folders fill in as they expand (click the chevron, double-click a
+folder row, or press Enter on it), then show their Markdown files, in Explorer's order. The current document is
+revealed and selected. Changes on disk show up as they happen, keeping what was expanded. Up (Alt+↑) re-roots the
+tree at the parent folder. View ▸ Files ▸ Only folders with Markdown hides folders with no Markdown beneath them;
+a background scan decides, looking at up to 4000 folders per folder. The filter box (Ctrl+P) shows the best
+matches from the folder's index, with their folders, all expanded. Right-click a row for Open, Open in Explorer,
+Copy path, and Expand / Collapse all below.
 
 **Contents.** The headings, nested by level. The section at the top of the view stays selected as you scroll
 (collapsed branches stay collapsed). A click goes to a heading. The filter box keeps the headings containing its
 text, with the headings they're under. Right-click a heading for Go to, Copy link to heading (`name.md#slug`), and
 Expand / Collapse all below.
 
-**Search.** Full-text search across the folder's Markdown files, on a worker thread. Results are grouped by file
-with one-line snippets, and Enter or a click jumps to the exact match.
+**Search.** Full-text search across the folder's Markdown files, running on a background `std.Io` worker. Results
+are grouped by file with one-line snippets, and Enter or a click jumps to the exact match.
 
 **Document.** Right-click for Copy, Select all, Copy link address (on a link), Copy link to this section, and Open
-containing folder. Links, images, math, callouts, footnotes, wide blocks, task checkboxes, the lightbox, warnings
-and styling behave as in mdview. `rubrikator.css` takes the place of `mdview.css`, and `macros.tex` keeps its name.
-See `samples\project` for a styled project.
+containing folder. Supports relative links to Markdown files and local folders (opening the folder's `README.md`
+or `index.md`, or showing the folder in the Files tree when neither exists), images, LaTeX math, callouts,
+footnotes, wide blocks, task checkboxes, the SVG lightbox, warnings, and project styling (`rubrikator.css` and
+`macros.tex`). See `samples\project` for a styled project.
 
 **Remembered** in `HKCU\Software\rubrikator`:
 - the sidebar, its tab and its width
@@ -102,8 +103,8 @@ See `samples\project` for a styled project.
 | File | What |
 |---|---|
 | `src/main.zig` | The app: window, menus, toolbar, commands, sidebar, live reload, settings, context menus |
-| `src/docview.zig` | The document control (a lattice custom widget around mdview's renderer): scrolling, links, history, selection, find, checkboxes, lightbox, warnings |
-| `src/doc.zig`, `src/view.zig`, `src/images.zig`, `src/wic.zig`, `src/math.zig`, `src/style.zig`, `src/callout.zig`, `src/lightbox.zig`, `src/tasks.zig`, `src/theme.zig`, `src/warnings.zig`, `src/d2d.zig` | The renderer, copied from mdview |
+| `src/docview.zig` | The document control (a lattice custom widget wrapping the renderer): scrolling, links, history, selection, find, checkboxes, lightbox, warnings |
+| `src/doc.zig`, `src/view.zig`, `src/images.zig`, `src/wic.zig`, `src/math.zig`, `src/style.zig`, `src/callout.zig`, `src/lightbox.zig`, `src/tasks.zig`, `src/theme.zig`, `src/warnings.zig`, `src/d2d.zig` | The Direct2D/DirectWrite document renderer |
 | `src/contents.zig` | Contents tree and its filter |
 | `src/filetree.zig` | Files tree: folders, filter, live refresh, remembered expansion, only folders with Markdown |
 | `src/files.zig` | Folder listing and the wiki-link index |
