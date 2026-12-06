@@ -16,7 +16,7 @@ pub const Result = struct {
     gen: u32,
     /// What the tree said about the folder (1: shown, 0: hidden, asked again).
     tag: usize,
-    path: [:0]u16,
+    path: []u8,
     has_markdown: bool,
 };
 
@@ -42,7 +42,7 @@ pub const Scanner = struct {
         func: *const fn (*anyopaque, Result) void,
     };
 
-    const Job = struct { gen: u32, tag: usize, path: [:0]u16 };
+    const Job = struct { gen: u32, tag: usize, path: []u8 };
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, platform: *lt.Platform, on_result: Callback) !*Scanner {
         const s = try gpa.create(Scanner);
@@ -69,8 +69,8 @@ pub const Scanner = struct {
         s.gpa.destroy(s);
     }
 
-    pub fn push(s: *Scanner, gen: u32, tag: usize, path: []const u16) void {
-        const copy = s.gpa.dupeSentinel(u16, path, 0) catch return;
+    pub fn push(s: *Scanner, gen: u32, tag: usize, path: []const u8) void {
+        const copy = s.gpa.dupe(u8, path) catch return;
         s.lock.lockUncancelable(s.io);
         s.jobs.append(s.gpa, .{ .gen = gen, .tag = tag, .path = copy }) catch s.gpa.free(copy);
         s.wake.signal(s.io);
@@ -156,14 +156,16 @@ pub const Scanner = struct {
     }
 };
 
-/// Whether `root` has a Markdown file (by extension) anywhere beneath it. Looks at no more
-/// than `left.*` folders (then says yes); null when `cancel` was set.
-pub fn hasMarkdownBeneath(gpa: std.mem.Allocator, root: []const u16, left: *usize, cancel: *const std.atomic.Value(bool)) ?bool {
+/// Whether `root` (UTF-8) has a Markdown file (by extension) anywhere beneath it. Looks at
+/// no more than `left.*` folders (then says yes); null when `cancel` was set.
+pub fn hasMarkdownBeneath(gpa: std.mem.Allocator, root: []const u8, left: *usize, cancel: *const std.atomic.Value(bool)) ?bool {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    // Keep internal BFS traversal in UTF-16 for FindFirstFileExW; public API stays UTF-8.
+    const wroot = std.unicode.wtf8ToWtf16LeAlloc(a, root) catch return true;
     var queue: std.ArrayList([]const u16) = .empty;
-    queue.append(a, root) catch return true;
+    queue.append(a, wroot) catch return true;
     var qi: usize = 0;
     while (qi < queue.items.len) : (qi += 1) {
         if (cancel.load(.acquire)) return null;
@@ -185,7 +187,7 @@ pub fn hasMarkdownBeneath(gpa: std.mem.Allocator, root: []const u16, left: *usiz
             const skip = name.len == 0 or name[0] == '.' or fd.dwFileAttributes & (w.FILE_ATTRIBUTE_HIDDEN | w.FILE_ATTRIBUTE_SYSTEM) != 0;
             if (!skip) {
                 if (fd.dwFileAttributes & w.FILE_ATTRIBUTE_DIRECTORY == 0) {
-                    if (files.hasListedExt(name)) return true;
+                    if (files.hasListedExtWide(name)) return true;
                 } else if (fd.dwFileAttributes & w.FILE_ATTRIBUTE_REPARSE_POINT == 0) {
                     const full = a.alloc(u16, dir.len + sep + name.len) catch return true;
                     @memcpy(full[0..dir.len], dir);
@@ -201,13 +203,12 @@ pub fn hasMarkdownBeneath(gpa: std.mem.Allocator, root: []const u16, left: *usiz
 }
 
 test "no folder, no Markdown; an exhausted budget says yes" {
-    const L = std.unicode.utf8ToUtf16LeStringLiteral;
     var cancel: std.atomic.Value(bool) = .init(false);
     var left: usize = 10;
-    try std.testing.expectEqual(@as(?bool, false), hasMarkdownBeneath(std.testing.allocator, L("Z:\\no\\such\\folder"), &left, &cancel));
+    try std.testing.expectEqual(@as(?bool, false), hasMarkdownBeneath(std.testing.allocator, "Z:\\no\\such\\folder", &left, &cancel));
     left = 0;
-    try std.testing.expectEqual(@as(?bool, true), hasMarkdownBeneath(std.testing.allocator, L("C:\\"), &left, &cancel));
+    try std.testing.expectEqual(@as(?bool, true), hasMarkdownBeneath(std.testing.allocator, "C:\\", &left, &cancel));
     cancel.store(true, .release);
     left = 10;
-    try std.testing.expectEqual(@as(?bool, null), hasMarkdownBeneath(std.testing.allocator, L("C:\\"), &left, &cancel));
+    try std.testing.expectEqual(@as(?bool, null), hasMarkdownBeneath(std.testing.allocator, "C:\\", &left, &cancel));
 }

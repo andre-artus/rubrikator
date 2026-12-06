@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const w = @import("win32.zig");
+const util = @import("util.zig");
 const L = w.L;
 
 const gpa = std.heap.smp_allocator;
@@ -19,8 +20,8 @@ pub const Options = struct {
 };
 
 pub const Target = struct {
-    path: [:0]const u16,
-    rel: []const u16,
+    path: []const u8,
+    rel: []const u8,
 };
 
 pub const HitItem = struct {
@@ -36,8 +37,8 @@ pub const HitItem = struct {
 };
 
 pub const FileGroup = struct {
-    path: [:0]u16,
-    rel: []u16,
+    path: []u8,
+    rel: []u8,
     total_matches: usize,
     hits: []HitItem,
 
@@ -327,7 +328,7 @@ pub fn searchText(
 // ---------------------------------------------------------------- background search worker
 
 pub const Worker = struct {
-    const SnapshotFile = struct { path: [:0]u16, rel: []u16 };
+    const SnapshotFile = struct { path: []u8, rel: []u8 };
     const Job = struct {
         gen: u64,
         query_u8: []u8,
@@ -399,20 +400,20 @@ pub const Worker = struct {
         return gen;
     }
 
-    pub fn start(self: *Worker, io: std.Io, notify: Notify, targets: []const Target, query_u16: []const u16) u64 {
+    pub fn start(self: *Worker, io: std.Io, notify: Notify, targets: []const Target, query_u8: []const u8) u64 {
         self.ensureStarted(io, notify);
-        const trimmed = std.mem.trim(u16, query_u16, &.{ ' ', '\t', '\r', '\n' });
+        const trimmed = std.mem.trim(u8, query_u8, " \t\r\n");
         if (trimmed.len == 0 or targets.len == 0) return self.cancel();
 
         const gen = self.generation.fetchAdd(1, .seq_cst) + 1;
-        const q8 = utf16ToUtf8Alloc(gpa, trimmed) catch return gen;
+        const q8 = gpa.dupe(u8, trimmed) catch return gen;
         const files = gpa.alloc(SnapshotFile, targets.len) catch {
             gpa.free(q8);
             return gen;
         };
         var n: usize = 0;
         for (targets) |t| {
-            const p = gpa.dupeSentinel(u16, t.path, 0) catch {
+            const p = gpa.dupe(u8, t.path) catch {
                 for (files[0..n]) |f| {
                     gpa.free(f.path);
                     gpa.free(f.rel);
@@ -421,7 +422,7 @@ pub const Worker = struct {
                 gpa.free(q8);
                 return gen;
             };
-            const r = gpa.dupe(u16, t.rel) catch {
+            const r = gpa.dupe(u8, t.rel) catch {
                 gpa.free(p);
                 for (files[0..n]) |f| {
                     gpa.free(f.path);
@@ -522,12 +523,12 @@ pub const Worker = struct {
             total_hits += file_total;
             stored_hits += file_hits.items.len;
 
-            const path_dup = gpa.dupeSentinel(u16, f.path, 0) catch {
+            const path_dup = gpa.dupe(u8, f.path) catch {
                 for (file_hits.items) |*h| h.deinit(gpa);
                 file_hits.deinit(gpa);
                 continue;
             };
-            const rel_dup = gpa.dupe(u16, f.rel) catch {
+            const rel_dup = gpa.dupe(u8, f.rel) catch {
                 gpa.free(path_dup);
                 for (file_hits.items) |*h| h.deinit(gpa);
                 file_hits.deinit(gpa);
@@ -572,8 +573,10 @@ pub const Worker = struct {
     }
 };
 
-fn readBoundedFile(path: [:0]const u16, max_bytes: usize) ?[]u8 {
-    const h = w.CreateFileW(path, w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, w.FILE_FLAG_SEQUENTIAL_SCAN, null);
+fn readBoundedFile(path: []const u8, max_bytes: usize) ?[]u8 {
+    var wp = util.WidePath.init(gpa, path) catch return null;
+    defer wp.deinit(gpa);
+    const h = w.CreateFileW(wp.slice(), w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, w.FILE_FLAG_SEQUENTIAL_SCAN, null);
     if (h == w.INVALID_HANDLE_VALUE) return null;
     defer _ = w.CloseHandle(h);
     var size: i64 = 0;
@@ -595,18 +598,6 @@ fn readBoundedFile(path: [:0]const u16, max_bytes: usize) ?[]u8 {
     };
     gpa.free(buf);
     return exact;
-}
-
-fn utf16ToUtf8Alloc(alloc: std.mem.Allocator, src: []const u16) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var it = std.unicode.Utf16LeIterator.init(src);
-    while (it.nextCodepoint() catch null) |cp| {
-        var enc: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &enc) catch continue;
-        try out.appendSlice(alloc, enc[0..n]);
-    }
-    return out.toOwnedSlice(alloc);
 }
 
 test "searchText case-insensitive matches, line numbers, and limits" {
@@ -709,8 +700,8 @@ test "Worker starts and stops cleanly on std.Io" {
     var worker: Worker = .{};
     defer worker.stop();
     const notify: Notify = .{ .ctx = &sink, .func = Sink.onBatch };
-    const targets = [_]Target{.{ .path = L("Z:\\no\\such\\file.md"), .rel = L("file.md") }};
-    const gen = worker.start(std.testing.io, notify, &targets, L("needle"));
+    const targets = [_]Target{.{ .path = "Z:\\no\\such\\file.md", .rel = "file.md" }};
+    const gen = worker.start(std.testing.io, notify, &targets, "needle");
     // Wait briefly for the worker task to process the nonexistent file and deliver its empty batch.
     var spins: usize = 0;
     while (sink.done_gen.load(.acquire) != gen and spins < 500) : (spins += 1) {

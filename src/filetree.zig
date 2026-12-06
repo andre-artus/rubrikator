@@ -10,7 +10,6 @@
 
 const std = @import("std");
 const lt = @import("lattice");
-const w = @import("win32.zig");
 const files = @import("files.zig");
 const expanded = @import("expanded.zig");
 const mdscan = @import("mdscan.zig");
@@ -18,7 +17,7 @@ const util = @import("util.zig");
 
 /// What a node stands for (its `tag` points at one).
 const Item = struct {
-    path: [:0]u16,
+    path: []u8,
     dir: bool,
 };
 
@@ -34,7 +33,7 @@ pub const FileTree = struct {
     /// The wiki index (owned by the app): the filter searches it.
     index: ?*files.Index = null,
     /// The folders open before filtering (restored when the filter is cleared).
-    saved_open: std.ArrayList([:0]u16) = .empty,
+    saved_open: std.ArrayList([]u8) = .empty,
     /// Remembers which folders were expanded under each top folder (the "remember" extra).
     memory: ?*expanded.Store = null,
     /// View > Files > Only folders with Markdown: folders with none beneath them are
@@ -45,20 +44,19 @@ pub const FileTree = struct {
     /// Bumped whenever the tree is cleared, so answers about old nodes are dropped.
     gen: u32 = 0,
     /// Folders found to have no Markdown (not shown; asked again after a change on disk).
-    no_markdown: std.ArrayList([:0]u16) = .empty,
+    no_markdown: std.ArrayList([]u8) = .empty,
     filtering: bool = false,
     items: std.ArrayList(*Item) = .empty,
-    /// The folder at the top of the tree (no trailing backslash, except "C:\").
-    dir: [util.max_path]u16 = undefined,
+    /// The folder at the top of the tree (no trailing backslash, except "C:\"), UTF-8.
+    dir: [4096]u8 = undefined,
     dir_len: usize = 0,
-    /// The current document, revealed when the tree is (re)built.
-    current: [util.max_path]u16 = undefined,
+    /// The current document, revealed when the tree is (re)built (UTF-8).
+    current: [4096]u8 = undefined,
     current_len: usize = 0,
     syncing: bool = false,
-    crumb_buf: [1024]u8 = undefined,
     /// A file was chosen (`chosen`, valid during the call).
     on_open: lt.Callback(*FileTree) = .none,
-    chosen: [:0]const u16 = &.{},
+    chosen: []const u8 = "",
     /// The top folder changed (Up): the app re-roots the wiki index with it.
     on_root: lt.Callback(*FileTree) = .none,
 
@@ -114,7 +112,7 @@ pub const FileTree = struct {
         return self.dir_len > 0;
     }
 
-    pub fn folder(self: *const FileTree) []const u16 {
+    pub fn folder(self: *const FileTree) []const u8 {
         return self.dir[0..self.dir_len];
     }
 
@@ -131,13 +129,13 @@ pub const FileTree = struct {
     }
 
     /// Shows `dir` at the top of the tree.
-    pub fn open(self: *FileTree, dir: []const u16) void {
+    pub fn open(self: *FileTree, dir: []const u8) void {
         self.openDir(dir, false);
     }
 
-    fn openDir(self: *FileTree, dir: []const u16, notify_root: bool) void {
+    fn openDir(self: *FileTree, dir: []const u8, notify_root: bool) void {
         const p = files.trimSlash(dir);
-        if (p.len == 0 or p.len >= self.dir.len) return;
+        if (p.len == 0 or p.len > self.dir.len) return;
         self.rememberExpanded();
         self.clearSaved();
         @memcpy(self.dir[0..p.len], p);
@@ -154,22 +152,8 @@ pub const FileTree = struct {
         if (!self.hasFolder() or self.filtering) return;
         self.clearSaved();
         self.saveOpen(null);
-        const root_u8 = util.wideToUtf8Alloc(self.gpa, self.folder()) catch {
-            self.clearSaved();
-            return;
-        };
-        defer self.gpa.free(root_u8);
-        var u8_paths: std.ArrayList([]u8) = .empty;
-        defer {
-            for (u8_paths.items) |p| self.gpa.free(p);
-            u8_paths.deinit(self.gpa);
-        }
-        for (self.saved_open.items) |p16| {
-            const p8 = util.wideToUtf8Alloc(self.gpa, p16) catch continue;
-            u8_paths.append(self.gpa, p8) catch self.gpa.free(p8);
-        }
-        const paths: []const []const u8 = @ptrCast(u8_paths.items);
-        m.remember(root_u8, paths);
+        const paths: []const []const u8 = @ptrCast(self.saved_open.items);
+        m.remember(self.folder(), paths);
         self.clearSaved();
     }
 
@@ -177,17 +161,12 @@ pub const FileTree = struct {
     fn restoreExpanded(self: *FileTree) void {
         const m = self.memory orelse return;
         if (self.filtering) return;
-        const root_u8 = util.wideToUtf8Alloc(self.gpa, self.folder()) catch return;
-        defer self.gpa.free(root_u8);
-        const r = m.lookup(root_u8) orelse return;
+        const r = m.lookup(self.folder()) orelse return;
         self.clearSaved();
         const root = self.folder();
-        for (r.rels.items) |rel_u8| {
-            var rel_wp = util.WidePath.init(self.gpa, rel_u8) catch continue;
-            defer rel_wp.deinit(self.gpa);
-            const rel = rel_wp.slice();
+        for (r.rels.items) |rel| {
             const sep: usize = if (root[root.len - 1] == '\\') 0 else 1;
-            const full = self.gpa.allocSentinel(u16, root.len + sep + rel.len, 0) catch break;
+            const full = self.gpa.alloc(u8, root.len + sep + rel.len) catch break;
             @memcpy(full[0..root.len], root);
             if (sep == 1) full[root.len] = '\\';
             @memcpy(full[root.len + sep ..], rel);
@@ -212,14 +191,15 @@ pub const FileTree = struct {
 
     /// Shows the folder holding `file`: within the tree if it's under the top folder, else
     /// as the new top folder. Then reveals and selects the file.
-    pub fn showFile(self: *FileTree, file: []const u16) void {
-        if (file.len >= self.current.len) return;
+    pub fn showFile(self: *FileTree, file: []const u8) void {
+        if (file.len > self.current.len) return;
         @memcpy(self.current[0..file.len], file);
         self.current_len = file.len;
-        const slash = std.mem.lastIndexOfScalar(u16, file, '\\') orelse return;
+        const slash = std.mem.lastIndexOfScalar(u8, file, '\\') orelse return;
         const parent = if (slash == 2 and file.len > 2 and file[1] == ':') file[0..3] else file[0..slash];
         if (!self.hasFolder() or !files.isUnder(parent, self.folder())) {
-            var buf: [util.max_path]u16 = undefined;
+            var buf: [4096]u8 = undefined;
+            if (parent.len > buf.len) return;
             @memcpy(buf[0..parent.len], parent);
             self.openDir(buf[0..parent.len], true);
         } else self.revealCurrent();
@@ -229,10 +209,8 @@ pub const FileTree = struct {
     pub fn rebuild(self: *FileTree) void {
         self.up.setEnabled(files.parentOf(self.folder()) != null);
         // The folder's name; the whole path in its tooltip.
-        const full = util.utf16ToUtf8Buf(self.folder(), &self.crumb_buf);
-        self.crumb.widget().setTooltip(full) catch {};
-        var nbuf: [512]u8 = undefined;
-        self.crumb.setText(util.utf16ToUtf8Buf(files.lastSegment(self.folder()), &nbuf)) catch {};
+        self.crumb.widget().setTooltip(self.folder()) catch {};
+        self.crumb.setText(files.lastSegment(self.folder())) catch {};
         if (self.filtering) return self.applyFilter();
         self.syncing = true;
         defer self.syncing = false;
@@ -262,9 +240,9 @@ pub const FileTree = struct {
         self.revealCurrent();
     }
 
-    fn addNode(self: *FileTree, parent: ?*lt.TreeNode, path: []const u16, name: []const u16, dir: bool) ?*lt.TreeNode {
+    fn addNode(self: *FileTree, parent: ?*lt.TreeNode, path: []const u8, name: []const u8, dir: bool) ?*lt.TreeNode {
         const item = self.gpa.create(Item) catch return null;
-        item.* = .{ .path = self.gpa.dupeSentinel(u16, path, 0) catch {
+        item.* = .{ .path = self.gpa.dupe(u8, path) catch {
             self.gpa.destroy(item);
             return null;
         }, .dir = dir };
@@ -273,8 +251,7 @@ pub const FileTree = struct {
             self.gpa.destroy(item);
             return null;
         };
-        var nbuf: [1024]u8 = undefined;
-        const node = self.tree.add(parent, util.utf16ToUtf8Buf(name, &nbuf)) catch return null;
+        const node = self.tree.add(parent, name) catch return null;
         node.tag = @intFromPtr(item);
         if (dir) {
             self.tree.setIcon(node, lt.icons.folder, lt.icons.folder_open);
@@ -289,12 +266,12 @@ pub const FileTree = struct {
         self.freeItems();
     }
 
-    fn fillChildren(self: *FileTree, parent: ?*lt.TreeNode, dir: []const u16) void {
+    fn fillChildren(self: *FileTree, parent: ?*lt.TreeNode, dir: []const u8) void {
         const entries = files.list(self.gpa, dir) catch return;
         defer files.freeList(self.gpa, entries);
         const scan = if (self.only_markdown and !self.filtering) self.ensureScanner() else null;
         for (entries) |e| {
-            var pbuf: [util.max_path]u16 = undefined;
+            var pbuf: [4096]u8 = undefined;
             const full = files.join(dir, e.name, &pbuf) orelse continue;
             if (e.dir and scan != null and self.knownEmpty(full) and !self.leadsToCurrent(full)) {
                 // Hidden; asked again in case Markdown arrived (then the tree is refreshed).
@@ -334,13 +311,13 @@ pub const FileTree = struct {
         self.no_markdown.clearRetainingCapacity();
     }
 
-    fn knownEmpty(self: *const FileTree, path: []const u16) bool {
-        for (self.no_markdown.items) |p| if (util.eqlPath(p, path)) return true;
+    fn knownEmpty(self: *const FileTree, path: []const u8) bool {
+        for (self.no_markdown.items) |p| if (util.eqlPathUtf8(p, path)) return true;
         return false;
     }
 
     /// The selected row's file or folder (what its context menu acts on).
-    pub fn selectedItem(self: *const FileTree) ?struct { path: [:0]const u16, dir: bool } {
+    pub fn selectedItem(self: *const FileTree) ?struct { path: []const u8, dir: bool } {
         const n = self.tree.selected orelse return null;
         const it = itemOf(n);
         return .{ .path = it.path, .dir = it.dir };
@@ -366,13 +343,13 @@ pub const FileTree = struct {
     }
 
     /// The row showing `path`, if it's in the tree.
-    fn findNode(self: *FileTree, path: []const u16) ?*lt.TreeNode {
+    fn findNode(self: *FileTree, path: []const u8) ?*lt.TreeNode {
         var parent: ?*lt.TreeNode = null;
         while (true) {
             var next: ?*lt.TreeNode = null;
             for (self.tree.childrenOf(parent)) |n| {
                 const it = itemOf(n);
-                if (util.eqlPath(it.path, path)) return n;
+                if (util.eqlPathUtf8(it.path, path)) return n;
                 if (it.dir and files.isUnder(path, it.path)) {
                     next = n;
                     break;
@@ -383,7 +360,7 @@ pub const FileTree = struct {
     }
 
     /// The current document is in this folder (never hidden).
-    fn leadsToCurrent(self: *const FileTree, path: []const u16) bool {
+    fn leadsToCurrent(self: *const FileTree, path: []const u8) bool {
         return self.current_len > 0 and files.isUnder(self.current[0..self.current_len], path);
     }
 
@@ -393,14 +370,14 @@ pub const FileTree = struct {
         if (r.has_markdown) {
             if (r.tag != 0) return;
             // A hidden folder has Markdown now.
-            for (self.no_markdown.items, 0..) |p, i| if (util.eqlPath(p, r.path)) {
+            for (self.no_markdown.items, 0..) |p, i| if (util.eqlPathUtf8(p, r.path)) {
                 self.gpa.free(self.no_markdown.swapRemove(i));
                 break;
             };
             return self.refresh();
         }
         if (!self.knownEmpty(r.path)) {
-            const copy = self.gpa.dupeSentinel(u16, r.path, 0) catch return;
+            const copy = self.gpa.dupe(u8, r.path) catch return;
             self.no_markdown.append(self.gpa, copy) catch self.gpa.free(copy);
         }
         if (r.tag == 0 or self.leadsToCurrent(r.path)) return;
@@ -428,7 +405,7 @@ pub const FileTree = struct {
             var next: ?*lt.TreeNode = null;
             for (self.tree.childrenOf(parent)) |n| {
                 const it = itemOf(n);
-                if (util.eqlPath(it.path, cur)) {
+                if (util.eqlPathUtf8(it.path, cur)) {
                     self.tree.select(n);
                     return;
                 }
@@ -474,7 +451,8 @@ pub const FileTree = struct {
     /// Up a folder: the parent becomes the top of the tree.
     pub fn goUp(self: *FileTree) void {
         const parent = files.parentOf(self.folder()) orelse return;
-        var buf: [util.max_path]u16 = undefined;
+        var buf: [4096]u8 = undefined;
+        if (parent.len > buf.len) return;
         @memcpy(buf[0..parent.len], parent);
         self.openDir(buf[0..parent.len], true);
     }
@@ -505,7 +483,7 @@ pub const FileTree = struct {
 
     fn saveOpen(self: *FileTree, parent: ?*lt.TreeNode) void {
         for (self.tree.childrenOf(parent)) |n| if (n.expanded) {
-            const p = self.gpa.dupeSentinel(u16, itemOf(n).path, 0) catch return;
+            const p = self.gpa.dupe(u8, itemOf(n).path) catch return;
             self.saved_open.append(self.gpa, p) catch return self.gpa.free(p);
             self.saveOpen(n);
         };
@@ -515,7 +493,7 @@ pub const FileTree = struct {
         for (self.tree.childrenOf(parent)) |n| {
             const it = itemOf(n);
             if (!it.dir) continue;
-            for (self.saved_open.items) |p| if (util.eqlPath(p, it.path)) {
+            for (self.saved_open.items) |p| if (util.eqlPathUtf8(p, it.path)) {
                 self.tree.setExpanded(n, true);
                 self.restoreOpen(n);
                 break;
@@ -551,13 +529,7 @@ pub const FileTree = struct {
         self.clearTree();
         const index = self.index orelse return;
         index.ensure(5000);
-        var q16: [256]u16 = undefined;
-        const query = util.utf8ToUtf16z(self.filter_box.text(), &q16) orelse {
-            self.tree.widget().setVisible(false);
-            self.empty.setText("No matching files") catch {};
-            self.empty.widget().setVisible(true);
-            return;
-        };
+        const query = self.filter_box.text();
         var matches: std.ArrayList(Match) = .empty;
         defer matches.deinit(self.gpa);
         for (index.entries.items) |*e| if (files.scoreMatch(e.name, e.rel, query)) |sc| {
@@ -588,11 +560,11 @@ pub const FileTree = struct {
     }
 
     fn byPath(_: void, a: Match, b: Match) bool {
-        return w.StrCmpLogicalW(a.entry.path.ptr, b.entry.path.ptr) < 0;
+        return std.ascii.lessThanIgnoreCase(a.entry.path, b.entry.path);
     }
 
     /// Adds a matching file under its folders (made as needed).
-    fn addMatch(self: *FileTree, root: []const u16, e: *const files.IndexEntry) ?*lt.TreeNode {
+    fn addMatch(self: *FileTree, root: []const u8, e: *const files.IndexEntry) ?*lt.TreeNode {
         var parent: ?*lt.TreeNode = null;
         var start: usize = 0;
         var i: usize = 0;
@@ -606,7 +578,7 @@ pub const FileTree = struct {
             // The folder node, if it is already there.
             const folder_path = e.path[0 .. base + i];
             var found: ?*lt.TreeNode = null;
-            for (self.tree.childrenOf(parent)) |n| if (itemOf(n).dir and util.eqlPath(itemOf(n).path, folder_path)) {
+            for (self.tree.childrenOf(parent)) |n| if (itemOf(n).dir and util.eqlPathUtf8(itemOf(n).path, folder_path)) {
                 found = n;
                 break;
             };

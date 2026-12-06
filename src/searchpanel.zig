@@ -10,7 +10,7 @@ const files = @import("files.zig");
 const util = @import("util.zig");
 
 pub const Jump = struct {
-    path: [:0]const u16,
+    path: []const u8,
     byte_offset: u32,
     query: []const u16,
     before: []const u16,
@@ -96,6 +96,7 @@ pub const SearchPanel = struct {
     }
 
     fn onQueryChange(self: *SearchPanel, tb: *lt.TextBox) void {
+        // Keep UTF-16 copy only for `Jump.query` (matched against DirectWrite UTF-16 doc text).
         const q = util.utf8ToUtf16z(tb.text(), &self.query16) orelse self.query16[0..0 :0];
         self.query_len = q.len;
         self.rerun();
@@ -103,7 +104,7 @@ pub const SearchPanel = struct {
 
     /// Searches again (the query or the folder changed).
     pub fn rerun(self: *SearchPanel) void {
-        const query = std.mem.trim(u16, self.query16[0..self.query_len], &.{ ' ', '\t' });
+        const query = std.mem.trim(u8, self.box.text(), " \t");
         const index = self.index orelse return;
         if (query.len == 0 or index.root_len == 0) {
             self.active_gen = self.worker.cancel();
@@ -161,8 +162,7 @@ pub const SearchPanel = struct {
         for (b.groups, 0..) |g, gi| {
             var buf: [1024]u8 = undefined;
             var tw: std.Io.Writer = .fixed(&buf);
-            var rbuf: [768]u8 = undefined;
-            tw.print("{s}  ({d})", .{ util.utf16ToUtf8Buf(g.rel, &rbuf), g.total_matches }) catch {};
+            tw.print("{s}  ({d})", .{ g.rel, g.total_matches }) catch {};
             const fnode = self.tree.add(null, tw.buffered()) catch return;
             fnode.tag = tagOf(gi, null);
             self.tree.setIcon(fnode, lt.icons.page, null);
