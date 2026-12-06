@@ -22,10 +22,12 @@ pub const Result = struct {
 
 pub const Scanner = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     platform: *lt.Platform,
-    thread: ?std.Thread = null,
-    lock: w.SRWLOCK = .{},
-    wake: ?w.HANDLE = null,
+    // Background scan task on the shared std.Io pool (replaces raw std.Thread + Win32 CreateEventW/SRWLOCK).
+    future: std.Io.Future(void) = undefined,
+    lock: std.Io.Mutex = .init,
+    wake: std.Io.Condition = .init,
     jobs: std.ArrayList(Job) = .empty,
     results: std.ArrayList(Result) = .empty,
     drain_posted: bool = false,
@@ -42,27 +44,23 @@ pub const Scanner = struct {
 
     const Job = struct { gen: u32, tag: usize, path: [:0]u16 };
 
-    pub fn create(gpa: std.mem.Allocator, platform: *lt.Platform, on_result: Callback) !*Scanner {
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, platform: *lt.Platform, on_result: Callback) !*Scanner {
         const s = try gpa.create(Scanner);
         errdefer gpa.destroy(s);
-        s.* = .{ .gpa = gpa, .platform = platform, .on_result = on_result };
-        s.wake = w.CreateEventW(null, w.FALSE, w.FALSE, null) orelse return error.CannotStart;
-        s.thread = std.Thread.spawn(.{}, run, .{s}) catch |e| {
-            _ = w.CloseHandle(s.wake.?);
-            return e;
-        };
+        s.* = .{ .gpa = gpa, .io = io, .platform = platform, .on_result = on_result };
+        s.future = try io.concurrent(run, .{s});
         return s;
     }
 
-    /// Stops the thread. Answers already posted to the UI thread are dropped.
+    /// Stops the worker task. Answers already posted to the UI thread are dropped.
     pub fn destroy(s: *Scanner) void {
-        w.AcquireSRWLockExclusive(&s.lock);
+        s.lock.lockUncancelable(s.io);
         s.quit = true;
         s.cancel.store(true, .release);
-        w.ReleaseSRWLockExclusive(&s.lock);
-        _ = w.SetEvent(s.wake.?);
-        if (s.thread) |t| t.join();
-        _ = w.CloseHandle(s.wake.?);
+        s.wake.signal(s.io);
+        s.lock.unlock(s.io);
+        // Cancel and await the Io future (wakes idle `wake.wait` immediately).
+        s.future.cancel(s.io);
         s.clearLocked();
         s.jobs.deinit(s.gpa);
         s.results.deinit(s.gpa);
@@ -73,16 +71,16 @@ pub const Scanner = struct {
 
     pub fn push(s: *Scanner, gen: u32, tag: usize, path: []const u16) void {
         const copy = s.gpa.dupeSentinel(u16, path, 0) catch return;
-        w.AcquireSRWLockExclusive(&s.lock);
+        s.lock.lockUncancelable(s.io);
         s.jobs.append(s.gpa, .{ .gen = gen, .tag = tag, .path = copy }) catch s.gpa.free(copy);
-        w.ReleaseSRWLockExclusive(&s.lock);
-        _ = w.SetEvent(s.wake.?);
+        s.wake.signal(s.io);
+        s.lock.unlock(s.io);
     }
 
     /// Drops queued questions and answers, and stops the one in progress.
     pub fn clear(s: *Scanner) void {
-        w.AcquireSRWLockExclusive(&s.lock);
-        defer w.ReleaseSRWLockExclusive(&s.lock);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
         s.cancel.store(true, .release);
         s.clearLocked();
     }
@@ -96,39 +94,42 @@ pub const Scanner = struct {
 
     fn run(s: *Scanner) void {
         while (true) {
-            w.AcquireSRWLockExclusive(&s.lock);
+            s.lock.lockUncancelable(s.io);
             if (s.quit) {
-                w.ReleaseSRWLockExclusive(&s.lock);
+                s.lock.unlock(s.io);
                 return;
             }
             // The folders added last are the ones just expanded: answer those first.
             const job = s.jobs.pop() orelse {
-                w.ReleaseSRWLockExclusive(&s.lock);
-                _ = w.WaitForSingleObject(s.wake.?, w.INFINITE);
+                s.wake.wait(s.io, &s.lock) catch {
+                    s.lock.unlock(s.io);
+                    return;
+                };
+                s.lock.unlock(s.io);
                 continue;
             };
             s.cancel.store(false, .release);
-            w.ReleaseSRWLockExclusive(&s.lock);
+            s.lock.unlock(s.io);
 
             var left: usize = budget;
             const answer = hasMarkdownBeneath(s.gpa, job.path, &left, &s.cancel) orelse {
                 s.gpa.free(job.path);
                 continue;
             };
-            w.AcquireSRWLockExclusive(&s.lock);
+            s.lock.lockUncancelable(s.io);
             if (s.quit) {
-                w.ReleaseSRWLockExclusive(&s.lock);
+                s.lock.unlock(s.io);
                 s.gpa.free(job.path);
                 return;
             }
             s.results.append(s.gpa, .{ .gen = job.gen, .tag = job.tag, .path = job.path, .has_markdown = answer }) catch s.gpa.free(job.path);
             const post = !s.drain_posted;
             s.drain_posted = true;
-            w.ReleaseSRWLockExclusive(&s.lock);
+            s.lock.unlock(s.io);
             if (post) s.platform.postToUi(.of(Scanner, s, drain)) catch {
-                w.AcquireSRWLockExclusive(&s.lock);
+                s.lock.lockUncancelable(s.io);
                 s.drain_posted = false;
-                w.ReleaseSRWLockExclusive(&s.lock);
+                s.lock.unlock(s.io);
             };
         }
     }
@@ -140,13 +141,13 @@ pub const Scanner = struct {
             s.gpa.destroy(s);
             return;
         }
-        w.AcquireSRWLockExclusive(&s.lock);
+        s.lock.lockUncancelable(s.io);
         s.drain_posted = false;
         const batch = s.results.toOwnedSlice(s.gpa) catch {
-            w.ReleaseSRWLockExclusive(&s.lock);
+            s.lock.unlock(s.io);
             return;
         };
-        w.ReleaseSRWLockExclusive(&s.lock);
+        s.lock.unlock(s.io);
         defer {
             for (batch) |r| s.gpa.free(r.path);
             s.gpa.free(batch);

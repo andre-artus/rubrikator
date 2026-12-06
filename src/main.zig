@@ -223,14 +223,14 @@ pub const App = struct {
         self.contents = try contents.Contents.create(gpa);
         self.contents.on_go = .of(App, self, onContentsGo);
         self.contents.on_filtered = .of(App, self, onContentsFiltered);
-        self.file_tree = try filetree.FileTree.create(gpa);
+        self.file_tree = try filetree.FileTree.create(gpa, self.io);
         self.file_tree.on_open = .of(App, self, onFileChosen);
         self.file_tree.on_root = .of(App, self, onFilesRoot);
         self.file_tree.index = &self.index;
         self.file_tree.memory = &self.expanded;
         self.file_tree.platform = self.platform;
         self.file_tree.only_markdown = self.saved.only_markdown;
-        self.search_panel = try searchpanel.SearchPanel.create(gpa, self.platform);
+        self.search_panel = try searchpanel.SearchPanel.create(gpa, self.io, self.platform);
         self.search_panel.index = &self.index;
         self.search_panel.on_jump = .of(App, self, onSearchJump);
         self.tabs = try lt.TabView.create(gpa, .{ .pages = &.{
@@ -238,7 +238,7 @@ pub const App = struct {
             .{ .title = "Files", .icon = lt.icons.folder, .content = self.file_tree.widget() },
             .{ .title = "Search", .icon = lt.icons.search, .content = self.search_panel.widget() },
         } });
-        self.doc = try DocView.create(self.platform, self.ui.theme.is_dark);
+        self.doc = try DocView.create(self.platform, self.io, self.ui.theme.is_dark);
         self.doc.message = welcome_text;
         if (self.saved.zoom != 100) self.doc.zoom(@as(f32, @floatFromInt(self.saved.zoom)) / 100);
         self.doc.on_change = .of(App, self, onDocChange);

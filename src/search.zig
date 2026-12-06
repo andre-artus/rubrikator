@@ -346,60 +346,61 @@ pub const Worker = struct {
 
     generation: std.atomic.Value(u64) = .init(0),
     quit: std.atomic.Value(bool) = .init(false),
-    lock: w.SRWLOCK = .{},
+    // Persistent std.Io worker task + futex Mutex/Condition (replaces raw Win32 CreateThread/CreateEventW/SRWLOCK).
+    io: ?std.Io = null,
+    lock: std.Io.Mutex = .init,
+    wake: std.Io.Condition = .init,
     pending: ?*Job = null,
-    event: ?w.HANDLE = null,
-    thread: ?w.HANDLE = null,
+    future: ?std.Io.Future(void) = null,
     notify: ?Notify = null,
 
-    pub fn ensureStarted(self: *Worker, notify: Notify) void {
-        if (self.thread != null) return;
+    pub fn ensureStarted(self: *Worker, io: std.Io, notify: Notify) void {
+        self.io = io;
+        if (self.future != null) return;
         self.quit.store(false, .release);
         self.notify = notify;
-        const ev = w.CreateEventW(null, w.FALSE, w.FALSE, null) orelse return;
-        self.event = ev;
-        const th = w.CreateThread(null, 0, workerMain, self, 0, null) orelse {
-            self.event = null;
-            _ = w.CloseHandle(ev);
-            return;
-        };
-        self.thread = th;
+        self.future = io.concurrent(workerMain, .{self}) catch null;
     }
 
-    /// Stops and joins the worker thread, closes its handles, and frees any pending job.
+    /// Stops and awaits the worker task and frees any pending job.
     pub fn stop(self: *Worker) void {
         self.quit.store(true, .seq_cst);
         _ = self.cancel();
-        if (self.event) |ev| _ = w.SetEvent(ev);
-        if (self.thread) |th| {
-            _ = w.WaitForSingleObject(th, w.INFINITE);
-            _ = w.CloseHandle(th);
-            self.thread = null;
-        }
-        if (self.event) |ev| {
-            _ = w.CloseHandle(ev);
-            self.event = null;
+        if (self.io) |io| {
+            self.lock.lockUncancelable(io);
+            self.wake.signal(io);
+            self.lock.unlock(io);
+            if (self.future) |*f| {
+                f.cancel(io);
+                self.future = null;
+            }
         }
         _ = self.cancel();
         self.notify = null;
+        self.io = null;
         self.quit.store(false, .release);
     }
 
     pub fn cancel(self: *Worker) u64 {
         const gen = self.generation.fetchAdd(1, .seq_cst) + 1;
-        w.AcquireSRWLockExclusive(&self.lock);
-        if (self.pending) |old| {
+        if (self.io) |io| {
+            self.lock.lockUncancelable(io);
+            if (self.pending) |old| {
+                self.pending = null;
+                self.lock.unlock(io);
+                old.deinit();
+            } else {
+                self.lock.unlock(io);
+            }
+        } else if (self.pending) |old| {
             self.pending = null;
-            w.ReleaseSRWLockExclusive(&self.lock);
             old.deinit();
-        } else {
-            w.ReleaseSRWLockExclusive(&self.lock);
         }
         return gen;
     }
 
-    pub fn start(self: *Worker, notify: Notify, targets: []const Target, query_u16: []const u16) u64 {
-        self.ensureStarted(notify);
+    pub fn start(self: *Worker, io: std.Io, notify: Notify, targets: []const Target, query_u16: []const u16) u64 {
+        self.ensureStarted(io, notify);
         const trimmed = std.mem.trim(u16, query_u16, &.{ ' ', '\t', '\r', '\n' });
         if (trimmed.len == 0 or targets.len == 0) return self.cancel();
 
@@ -444,35 +445,34 @@ pub const Worker = struct {
         };
         job.* = .{ .gen = gen, .query_u8 = q8, .files = files };
 
-        w.AcquireSRWLockExclusive(&self.lock);
+        self.lock.lockUncancelable(io);
         const prev = self.pending;
         self.pending = job;
-        w.ReleaseSRWLockExclusive(&self.lock);
+        self.wake.signal(io);
+        self.lock.unlock(io);
         if (prev) |p| p.deinit();
-        if (self.event) |ev| _ = w.SetEvent(ev);
         return gen;
     }
 
-    fn takePending(self: *Worker) ?*Job {
-        w.AcquireSRWLockExclusive(&self.lock);
-        defer w.ReleaseSRWLockExclusive(&self.lock);
-        const j = self.pending;
-        self.pending = null;
-        return j;
-    }
-
-    fn workerMain(ctx: ?*anyopaque) callconv(.winapi) u32 {
-        const self: *Worker = @ptrCast(@alignCast(ctx orelse return 0));
+    fn workerMain(self: *Worker) void {
+        const io = self.io orelse return;
         while (!self.quit.load(.acquire)) {
-            _ = w.WaitForSingleObject(self.event.?, w.INFINITE);
-            if (self.quit.load(.acquire)) break;
-            while (self.takePending()) |job| {
-                defer job.deinit();
+            self.lock.lockUncancelable(io);
+            while (self.pending == null and !self.quit.load(.acquire)) {
+                self.wake.wait(io, &self.lock) catch {
+                    self.lock.unlock(io);
+                    return;
+                };
+            }
+            const job = self.pending;
+            self.pending = null;
+            self.lock.unlock(io);
+            if (job) |j| {
+                defer j.deinit();
                 if (self.quit.load(.acquire)) break;
-                self.runJob(job);
+                self.runJob(j);
             }
         }
-        return 0;
     }
 
     fn runJob(self: *Worker, job: *const Job) void {
@@ -693,4 +693,28 @@ test "searchText aborts promptly when generation changes" {
     }
     const ok = try searchText(alloc, big, "line", 500, &gen, 1, &total, &hits);
     try std.testing.expect(!ok);
+}
+
+test "Worker starts and stops cleanly on std.Io" {
+    const Sink = struct {
+        done_gen: std.atomic.Value(u64) = .init(0),
+        fn onBatch(ctx: ?*anyopaque, batch: *ResultBatch) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            defer batch.free();
+            self.done_gen.store(batch.gen, .release);
+            return true;
+        }
+    };
+    var sink: Sink = .{};
+    var worker: Worker = .{};
+    defer worker.stop();
+    const notify: Notify = .{ .ctx = &sink, .func = Sink.onBatch };
+    const targets = [_]Target{.{ .path = L("Z:\\no\\such\\file.md"), .rel = L("file.md") }};
+    const gen = worker.start(std.testing.io, notify, &targets, L("needle"));
+    // Wait briefly for the worker task to process the nonexistent file and deliver its empty batch.
+    var spins: usize = 0;
+    while (sink.done_gen.load(.acquire) != gen and spins < 500) : (spins += 1) {
+        std.testing.io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expectEqual(gen, sink.done_gen.load(.acquire));
 }

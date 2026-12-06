@@ -183,7 +183,7 @@ pub const DocView = struct {
         .describe = describe,
     };
 
-    pub fn create(platform: *lt.Platform, dark: bool) !*DocView {
+    pub fn create(platform: *lt.Platform, io: std.Io, dark: bool) !*DocView {
         var dw: ?*d2d.DWriteFactory = null;
         if (!d2d.succeeded(d2d.DWriteCreateFactory(0, &d2d.DWriteFactory.iid, &dw))) return error.NoDirectWrite;
         const self = try gpa.create(DocView);
@@ -208,7 +208,7 @@ pub const DocView = struct {
         self.doc_style.reset(dark);
         self.res.setStyle(self.doc_style.computed);
         self.imgs.setTheme(dark, self.palette().get(.text));
-        self.imgs.start(.{ .ctx = self, .func = notifyImage });
+        self.imgs.start(io, .{ .ctx = self, .func = notifyImage });
         instance = self;
         return self;
     }

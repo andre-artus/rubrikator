@@ -19,6 +19,7 @@ pub const Jump = struct {
 
 pub const SearchPanel = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     platform: *lt.Platform,
     root: *lt.Grid,
     box: *lt.TextBox,
@@ -41,10 +42,10 @@ pub const SearchPanel = struct {
 
     var instance: ?*SearchPanel = null;
 
-    pub fn create(gpa: std.mem.Allocator, platform: *lt.Platform) !*SearchPanel {
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, platform: *lt.Platform) !*SearchPanel {
         const self = try gpa.create(SearchPanel);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .platform = platform, .root = undefined, .box = undefined, .summary = undefined, .tree = undefined };
+        self.* = .{ .gpa = gpa, .io = io, .platform = platform, .root = undefined, .box = undefined, .summary = undefined, .tree = undefined };
         self.box = try lt.TextBox.create(gpa, .{
             .placeholder = "Search the folder (Ctrl+Shift+F)",
             .icon = lt.icons.search,
@@ -122,7 +123,7 @@ pub const SearchPanel = struct {
         const targets = self.gpa.alloc(search.Target, index.entries.items.len) catch return;
         defer self.gpa.free(targets);
         for (index.entries.items, 0..) |e, i| targets[i] = .{ .path = e.path, .rel = e.rel };
-        self.active_gen = self.worker.start(.{ .ctx = self, .func = notify }, targets, query);
+        self.active_gen = self.worker.start(self.io, .{ .ctx = self, .func = notify }, targets, query);
         self.searching = true;
         self.summary.setText("Searching\u{2026}") catch {};
     }

@@ -248,10 +248,10 @@ pub const Store = struct {
         s.factory = null;
     }
 
-    /// Starts the decoding thread; results arrive through `notify`.
-    pub fn start(s: *Store, notify: Notify) void {
+    /// Starts the decoding worker on `io`; results arrive through `notify`.
+    pub fn start(s: *Store, io: std.Io, notify: Notify) void {
         s.started = true;
-        worker.start(notify);
+        worker.start(io, notify);
     }
 
     fn currentThemeSig(s: *const Store) u64 {
@@ -1028,49 +1028,53 @@ const worker = struct {
         }
     };
 
-    var lock: w.SRWLOCK = .{};
+    // Persistent std.Io worker task + futex Mutex/Condition (replaces raw Win32 CreateThread/CreateEventW/SRWLOCK).
+    var io_ctx: ?std.Io = null;
+    var lock: std.Io.Mutex = .init;
+    var wake: std.Io.Condition = .init;
     var jobs: std.ArrayList(Job) = .empty; // guarded by `lock`
-    var event: ?w.HANDLE = null;
-    var thread: ?w.HANDLE = null;
+    var future: ?std.Io.Future(void) = null;
     var target: ?Notify = null; // guarded by `lock`
     var quit: std.atomic.Value(bool) = .init(false);
 
-    fn start(notify: Notify) void {
-        w.AcquireSRWLockExclusive(&lock);
+    fn start(io: std.Io, notify: Notify) void {
+        io_ctx = io;
+        lock.lockUncancelable(io);
         target = notify;
-        w.ReleaseSRWLockExclusive(&lock);
-        if (thread != null) return;
+        lock.unlock(io);
+        if (future != null) return;
         quit.store(false, .release);
-        const ev = w.CreateEventW(null, w.FALSE, w.FALSE, null) orelse return;
-        event = ev;
-        const th = w.CreateThread(null, 0, run, null, 0, null) orelse {
-            event = null;
-            _ = w.CloseHandle(ev);
-            return;
-        };
-        thread = th;
-        _ = w.SetEvent(ev); // jobs may have been queued before the window existed
+        future = io.concurrent(run, .{io}) catch null;
+        // Wake in case jobs were queued before `start`.
+        lock.lockUncancelable(io);
+        wake.signal(io);
+        lock.unlock(io);
     }
 
     fn stop() void {
         quit.store(true, .seq_cst);
         cancelAll();
-        if (event) |e| _ = w.SetEvent(e);
-        if (thread) |th| {
-            _ = w.WaitForSingleObject(th, w.INFINITE);
-            _ = w.CloseHandle(th);
-            thread = null;
+        if (io_ctx) |io| {
+            lock.lockUncancelable(io);
+            wake.signal(io);
+            lock.unlock(io);
+            if (future) |*f| {
+                f.cancel(io);
+                future = null;
+            }
+            cancelAll();
+            lock.lockUncancelable(io);
+            jobs.deinit(gpa);
+            jobs = .empty;
+            target = null;
+            lock.unlock(io);
+            io_ctx = null;
+        } else {
+            for (jobs.items) |j| j.deinit();
+            jobs.deinit(gpa);
+            jobs = .empty;
+            target = null;
         }
-        if (event) |e| {
-            _ = w.CloseHandle(e);
-            event = null;
-        }
-        cancelAll();
-        w.AcquireSRWLockExclusive(&lock);
-        jobs.deinit(gpa);
-        jobs = .empty;
-        target = null;
-        w.ReleaseSRWLockExclusive(&lock);
         quit.store(false, .release);
     }
 
@@ -1089,7 +1093,7 @@ const worker = struct {
             return;
         };
         const vcopy = cloneQVars(vars);
-        w.AcquireSRWLockExclusive(&lock);
+        if (io_ctx) |io| lock.lockUncancelable(io);
         // A newer request for the same image replaces a queued one (e.g. rapid theme switch).
         for (jobs.items, 0..) |j, k| if (j.id == id) {
             j.deinit();
@@ -1110,25 +1114,20 @@ const worker = struct {
             freeVars(vcopy);
             if (svg_doc) |p| p.release();
         };
-        w.ReleaseSRWLockExclusive(&lock);
-        if (event) |e| _ = w.SetEvent(e);
+        if (io_ctx) |io| {
+            wake.signal(io);
+            lock.unlock(io);
+        }
     }
 
     fn cancelAll() void {
-        w.AcquireSRWLockExclusive(&lock);
-        defer w.ReleaseSRWLockExclusive(&lock);
+        if (io_ctx) |io| lock.lockUncancelable(io);
+        defer if (io_ctx) |io| lock.unlock(io);
         for (jobs.items) |j| j.deinit();
         jobs.clearRetainingCapacity();
     }
 
-    fn pop() ?Job {
-        w.AcquireSRWLockExclusive(&lock);
-        defer w.ReleaseSRWLockExclusive(&lock);
-        if (jobs.items.len == 0) return null;
-        return jobs.orderedRemove(0);
-    }
-
-    fn run(_: ?*anyopaque) callconv(.winapi) u32 {
+    fn run(io: std.Io) void {
         const com = w.CoInitializeEx(null, w.COINIT_MULTITHREADED) >= 0;
         defer if (com) w.CoUninitialize();
         const f = wic.createFactory();
@@ -1136,37 +1135,45 @@ const worker = struct {
         var sv: SvgWorker = .{};
         defer sv.deinit();
         while (!quit.load(.acquire)) {
-            _ = w.WaitForSingleObject(event.?, w.INFINITE);
-            if (quit.load(.acquire)) break;
-            while (pop()) |job| {
-                defer job.deinit();
-                if (quit.load(.acquire)) break;
-                const r = gpa.create(Result) catch continue;
-                if (job.svg) {
-                    const res = buildSvg(&sv, job.path, job.svg_doc, job.dark, job.fg, job.vars);
-                    r.* = .{
-                        .id = job.id,
-                        .parsed = res.parsed,
-                        .drawing = res.drawing,
-                        .theme_sig = job.theme_sig,
-                        .diags = res.diags,
-                    };
-                } else {
-                    r.* = .{
-                        .id = job.id,
-                        .pixels = if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null,
-                    };
-                }
-                w.AcquireSRWLockExclusive(&lock);
-                const notify = target;
-                w.ReleaseSRWLockExclusive(&lock);
-                if (quit.load(.acquire) or notify == null or !notify.?.func(notify.?.ctx, r)) {
-                    r.deinit();
-                    gpa.destroy(r);
-                }
+            lock.lockUncancelable(io);
+            while (jobs.items.len == 0 and !quit.load(.acquire)) {
+                wake.wait(io, &lock) catch {
+                    lock.unlock(io);
+                    return;
+                };
+            }
+            if (quit.load(.acquire)) {
+                lock.unlock(io);
+                return;
+            }
+            const job = jobs.orderedRemove(0);
+            lock.unlock(io);
+
+            defer job.deinit();
+            const r = gpa.create(Result) catch continue;
+            if (job.svg) {
+                const res = buildSvg(&sv, job.path, job.svg_doc, job.dark, job.fg, job.vars);
+                r.* = .{
+                    .id = job.id,
+                    .parsed = res.parsed,
+                    .drawing = res.drawing,
+                    .theme_sig = job.theme_sig,
+                    .diags = res.diags,
+                };
+            } else {
+                r.* = .{
+                    .id = job.id,
+                    .pixels = if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null,
+                };
+            }
+            lock.lockUncancelable(io);
+            const notify = target;
+            lock.unlock(io);
+            if (quit.load(.acquire) or notify == null or !notify.?.func(notify.?.ctx, r)) {
+                r.deinit();
+                gpa.destroy(r);
             }
         }
-        return 0;
     }
 };
 

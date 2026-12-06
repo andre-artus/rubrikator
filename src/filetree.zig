@@ -24,6 +24,7 @@ const Item = struct {
 
 pub const FileTree = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     root: *lt.Grid,
     up: *lt.Widget,
     crumb: *lt.Label,
@@ -63,10 +64,10 @@ pub const FileTree = struct {
 
     pub const expand_limit: lt.TreeView.ExpandLimit = .{ .max_depth = files.Index.max_depth, .max_nodes = 2000 };
 
-    pub fn create(gpa: std.mem.Allocator) !*FileTree {
+    pub fn create(gpa: std.mem.Allocator, io: std.Io) !*FileTree {
         const self = try gpa.create(FileTree);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .root = undefined, .up = undefined, .crumb = undefined, .tree = undefined, .empty = undefined, .filter_box = undefined };
+        self.* = .{ .gpa = gpa, .io = io, .root = undefined, .up = undefined, .crumb = undefined, .tree = undefined, .empty = undefined, .filter_box = undefined };
         self.up = try lt.ToolBar.iconButton(gpa, lt.icons.up, "Up a folder (Alt+Up)", .of(FileTree, self, onUp));
         self.up.layout.col = 0;
         self.crumb = try lt.Label.create(gpa, .{ .text = "", .ellipsis = true, .variant = .muted, .layout = .{ .col = 1, .align_y = .center, .margin = .{ .left = 4 } } });
@@ -305,7 +306,7 @@ pub const FileTree = struct {
     fn ensureScanner(self: *FileTree) ?*mdscan.Scanner {
         if (self.scanner) |sc| return sc;
         const p = self.platform orelse return null;
-        self.scanner = mdscan.Scanner.create(self.gpa, p, .{ .ctx = self, .func = onScanned }) catch null;
+        self.scanner = mdscan.Scanner.create(self.gpa, self.io, p, .{ .ctx = self, .func = onScanned }) catch null;
         return self.scanner;
     }
 

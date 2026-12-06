@@ -200,14 +200,6 @@ pub extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) BOOL;
 pub extern "kernel32" fn FindFirstChangeNotificationW(WSTR, BOOL, u32) callconv(.winapi) HANDLE;
 pub extern "kernel32" fn FindNextChangeNotification(HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn FindCloseChangeNotification(HANDLE) callconv(.winapi) BOOL;
-pub const THREAD_PROC = *const fn (?*anyopaque) callconv(.winapi) u32;
-pub extern "kernel32" fn CreateThread(?*anyopaque, usize, THREAD_PROC, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?HANDLE;
-pub extern "kernel32" fn CreateEventW(?*anyopaque, BOOL, BOOL, ?WSTR) callconv(.winapi) ?HANDLE;
-pub extern "kernel32" fn SetEvent(HANDLE) callconv(.winapi) BOOL;
-pub extern "kernel32" fn WaitForSingleObject(HANDLE, u32) callconv(.winapi) u32;
-pub const SRWLOCK = extern struct { ptr: ?*anyopaque = null };
-pub extern "kernel32" fn AcquireSRWLockExclusive(*SRWLOCK) callconv(.winapi) void;
-pub extern "kernel32" fn ReleaseSRWLockExclusive(*SRWLOCK) callconv(.winapi) void;
 pub extern "kernel32" fn MultiByteToWideChar(cp: u32, flags: u32, src: [*]const u8, src_len: i32, dst: ?[*]u16, dst_len: i32) callconv(.winapi) i32;
 pub extern "kernel32" fn WideCharToMultiByte(cp: u32, flags: u32, src: [*]const u16, src_len: i32, dst: ?[*]u8, dst_len: i32, def: ?*anyopaque, used_def: ?*BOOL) callconv(.winapi) i32;
 
