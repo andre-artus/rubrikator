@@ -69,23 +69,20 @@ fn showUsage(platform: *lt.Platform) void {
     _ = platform.messageBox(null, .{ .title = app_name, .text = comptime usageText("\n"), .icon = .info });
 }
 
-/// Opens Explorer on `path`: the folder itself, or (`select`) its folder with it selected.
-fn showInExplorer(path: []const u16, select: bool) void {
-    var buf: [util.max_path + 16]u16 = undefined;
+/// Opens Explorer on `path` (UTF-8): the folder itself, or (`select`) its folder with it selected.
+fn showInExplorer(path: []const u8, select: bool) void {
+    const gpa = std.heap.smp_allocator;
     if (!select) {
-        if (path.len >= buf.len) return;
-        @memcpy(buf[0..path.len], path);
-        buf[path.len] = 0;
-        _ = w.ShellExecuteW(null, w.L("open"), buf[0..path.len :0], null, null, w.SW_SHOWNORMAL);
+        var wp = util.WidePath.init(gpa, path) catch return;
+        defer wp.deinit(gpa);
+        _ = w.ShellExecuteW(null, w.L("open"), wp.slice(), null, null, w.SW_SHOWNORMAL);
         return;
     }
-    const pre = w.L("/select,\"");
-    if (pre.len + path.len + 2 > buf.len) return;
-    @memcpy(buf[0..pre.len], pre);
-    @memcpy(buf[pre.len..][0..path.len], path);
-    buf[pre.len + path.len] = '"';
-    buf[pre.len + path.len + 1] = 0;
-    _ = w.ShellExecuteW(null, w.L("open"), w.L("explorer.exe"), buf[0 .. pre.len + path.len + 1 :0], null, w.SW_SHOWNORMAL);
+    const arg_u8 = std.fmt.allocPrint(gpa, "/select,\"{s}\"", .{path}) catch return;
+    defer gpa.free(arg_u8);
+    var wp = util.WidePath.init(gpa, arg_u8) catch return;
+    defer wp.deinit(gpa);
+    _ = w.ShellExecuteW(null, w.L("open"), w.L("explorer.exe"), wp.slice(), null, w.SW_SHOWNORMAL);
 }
 
 /// Adds rubrikator to Explorer or removes it, and says how that went. False on failure.
@@ -141,7 +138,6 @@ pub const App = struct {
     index: files.Index = .{},
     /// The document the contents were built for (rebuilt when it changes).
     contents_doc: ?*const dm.Doc = null,
-    warn_path: [1024]u8 = undefined,
     find_bar: *lt.Widget = undefined,
     sidebar_item: ?*lt.MenuItem = null,
     /// View > Theme: System, Light, Dark (the one in use is checked).
@@ -153,8 +149,8 @@ pub const App = struct {
     /// What the status bar says when no link is under the pointer (owned copy).
     status_text: [1024]u8 = undefined,
     status_len: usize = 0,
-    /// The document the status bar last named.
-    shown_path: [util.max_path]u16 = undefined,
+    /// The document the status bar last named (UTF-8).
+    shown_path: [4096]u8 = undefined,
     shown_len: usize = 0,
     sidebar_shown: bool = true,
     trace: Trace = .{},
@@ -452,7 +448,7 @@ pub const App = struct {
     }
 
     /// Explorer's `"%V"` on a drive root (`D:\`) arrives as `D:"` because `\"` escapes `"`.
-    fn normalizeInputPath(path: []const u8, buf: *[util.max_path]u8) []const u8 {
+    fn normalizeInputPath(path: []const u8, buf: []u8) []const u8 {
         if (path.len >= 3 and path.len <= buf.len and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and path[path.len - 1] == '"') {
             @memcpy(buf[0 .. path.len - 1], path[0 .. path.len - 1]);
             buf[path.len - 1] = '\\';
@@ -463,10 +459,10 @@ pub const App = struct {
 
     /// Opens a file or a folder (relative paths are resolved).
     pub fn openPath(self: *App, path: []const u8) void {
-        var norm_buf: [util.max_path]u8 = undefined;
+        var norm_buf: [4096]u8 = undefined;
         const norm = normalizeInputPath(path, &norm_buf);
-        var buf: [util.max_path]u16 = undefined;
-        const full = util.fullPath(norm, &buf) orelse return self.setStatus("Can't open {s}", .{path});
+        const full = util.fullPathAlloc(self.gpa, norm) orelse return self.setStatus("Can't open {s}", .{path});
+        defer self.gpa.free(full);
         if (util.isFolder(full)) return self.openFolder(full);
         if (!util.exists(full)) return self.setStatus("{s} doesn't exist", .{path});
         self.openFile(full);
@@ -476,21 +472,15 @@ pub const App = struct {
     fn findFolderDoc(dir: []const u8, buf: []u8) ?[]const u8 {
         for ([_][]const u8{ "README.md", "readme.md", "index.md" }) |leaf| {
             const p = files.join(dir, leaf, buf) orelse continue;
-            if (util.existsUtf8(p) and !util.isFolderUtf8(p)) return p;
+            if (util.exists(p) and !util.isFolder(p)) return p;
         }
         return null;
     }
 
     /// Opens a folder: its README or index file, if it has one.
-    pub fn openFolder(self: *App, dir: []const u16) void {
-        const dir_u8 = util.wideToUtf8Alloc(self.gpa, dir) catch return;
-        defer self.gpa.free(dir_u8);
-        self.openFolderUtf8(dir_u8);
-    }
-
-    pub fn openFolderUtf8(self: *App, dir: []const u8) void {
+    pub fn openFolder(self: *App, dir: []const u8) void {
         const clean = files.trimSlash(dir);
-        self.setRootUtf8(clean);
+        self.setRoot(clean);
         var name: [4096]u8 = undefined;
         const readme = findFolderDoc(clean, &name);
         if (readme == null) self.file_tree.clearCurrent();
@@ -498,11 +488,7 @@ pub const App = struct {
         self.syncWatches();
         self.recentList().record(.folder, clean);
         self.updateWelcome();
-        if (readme) |p| {
-            var wp = util.WidePath.init(self.gpa, p) catch return;
-            defer wp.deinit(self.gpa);
-            return self.openFile(wp.slice());
-        }
+        if (readme) |p| return self.openFile(p);
         self.doc.clear("Pick a Markdown file from the folder.");
         if (!self.sidebar_shown) self.showSidebar(true);
         self.tabs.select(1);
@@ -513,12 +499,11 @@ pub const App = struct {
         self.openFolder(d.open_folder);
     }
 
-    pub fn openFile(self: *App, path: []const u16) void {
+    pub fn openFile(self: *App, path: []const u8) void {
         if (self.doc.loadFile(path, false)) {
             self.trace.mark("file");
         } else {
-            var u8buf: [1024]u8 = undefined;
-            self.setStatus("Can't read {s}", .{util.utf16ToUtf8Buf(path, &u8buf)});
+            self.setStatus("Can't read {s}", .{path});
         }
     }
 
@@ -527,12 +512,11 @@ pub const App = struct {
     /// Ensures `doc.root` and `index` match the incoming document's folder before stylesheets,
     /// macros and wiki links are resolved during `loadFile`.
     fn onDocBeforeLoad(self: *App, d: *DocView) void {
-        const file_u8 = util.wideToUtf8Alloc(self.gpa, d.docPath()) catch return;
-        defer self.gpa.free(file_u8);
-        const slash = std.mem.lastIndexOfScalar(u8, file_u8, '\\') orelse return;
-        const parent = if (slash == 2 and file_u8.len > 2 and file_u8[1] == ':') file_u8[0..3] else file_u8[0..slash];
+        const file = d.docPath();
+        const slash = std.mem.lastIndexOfScalar(u8, file, '\\') orelse return;
+        const parent = if (slash == 2 and file.len > 2 and file[1] == ':') file[0..3] else file[0..slash];
         if (!self.file_tree.hasFolder() or !files.isUnder(parent, self.file_tree.folder())) {
-            self.setRootUtf8(parent);
+            self.setRoot(parent);
         }
     }
 
@@ -547,14 +531,12 @@ pub const App = struct {
         if (d.path_len == 0) {
             self.shown_len = 0;
         } else if (!util.eqlPath(d.docPath(), self.shown_path[0..self.shown_len])) {
-            self.shown_len = d.path_len;
-            @memcpy(self.shown_path[0..d.path_len], d.docPath());
-            if (util.wideToUtf8Alloc(self.gpa, d.docPath())) |u8_doc| {
-                defer self.gpa.free(u8_doc);
-                self.setStatus("{s}", .{u8_doc});
-                self.file_tree.showFile(u8_doc);
-                self.recentList().record(.file, u8_doc);
-            } else |_| {}
+            const p = d.docPath();
+            self.shown_len = @min(p.len, self.shown_path.len);
+            @memcpy(self.shown_path[0..self.shown_len], p[0..self.shown_len]);
+            self.setStatus("{s}", .{p});
+            self.file_tree.showFile(p);
+            self.recentList().record(.file, p);
             self.syncWatches();
         }
         self.updateWelcome();
@@ -635,9 +617,7 @@ pub const App = struct {
     pub fn openLastFolder(self: *App) void {
         const dir = self.saved.lastFolder();
         if (dir.len == 0) return;
-        var wp = util.WidePath.init(self.gpa, dir) catch return;
-        defer wp.deinit(self.gpa);
-        if (util.isFolder(wp.slice())) self.openFolder(wp.slice());
+        if (util.isFolder(dir)) self.openFolder(dir);
     }
 
     fn onCloseRequested(self: *App, _: *bool) void {
@@ -657,8 +637,8 @@ pub const App = struct {
     /// Files dropped from Explorer: the first folder or Markdown file among them opens.
     fn onFilesDropped(self: *App, drop: lt.FileDrop) void {
         for (drop.paths) |p| {
-            var buf: [util.max_path]u16 = undefined;
-            const full = util.fullPath(p, &buf) orelse continue;
+            const full = util.fullPathAlloc(self.gpa, p) orelse continue;
+            defer self.gpa.free(full);
             if (util.isFolder(full)) return self.openFolder(full);
             const dot = std.mem.lastIndexOfScalar(u8, p, '.') orelse continue;
             if (std.mem.indexOfScalar(u8, p[dot..], '\\') != null or !dm.isMarkdownExt(p[dot..])) continue;
@@ -702,9 +682,7 @@ pub const App = struct {
     }
     fn ctxFilesExplorer(self: *App, _: *lt.MenuItem) void {
         const it = self.file_tree.selectedItem() orelse return;
-        var wp = util.WidePath.init(self.gpa, it.path) catch return;
-        defer wp.deinit(self.gpa);
-        showInExplorer(wp.slice(), !it.dir);
+        showInExplorer(it.path, !it.dir);
     }
     fn ctxFilesCopyPath(self: *App, _: *lt.MenuItem) void {
         const it = self.file_tree.selectedItem() orelse return;
@@ -801,17 +779,10 @@ pub const App = struct {
             };
         }
         const path = self.doc.docPath();
-        const name16 = path[if (std.mem.lastIndexOfScalar(u16, path, '\\')) |i| i + 1 else 0..];
-        var nbuf: [512]u8 = undefined;
-        const name = util.utf16ToUtf8Buf(name16, &nbuf);
+        const name = path[if (std.mem.lastIndexOfScalar(u8, path, '\\')) |i| i + 1 else 0..];
         var out: [1100]u8 = undefined;
         const link = std.fmt.bufPrint(&out, "{s}#{s}", .{ name, slug }) catch return;
         self.copyText(link, "Copied the link to the heading");
-    }
-
-    fn copyPath(self: *App, path: []const u16) void {
-        var buf: [util.max_path * 3]u8 = undefined;
-        self.copyText(util.utf16ToUtf8Buf(path, &buf), "Copied the path");
     }
 
     fn copyText(self: *App, text: []const u8, done: []const u8) void {
@@ -840,14 +811,12 @@ pub const App = struct {
     }
 
     fn onRecentOpen(self: *App, r: *recent.Recent) void {
-        if (!util.existsUtf8(r.chosen)) return self.setStatus("That {s} no longer exists", .{if (r.chosen_kind == .folder) "folder" else "file"});
-        var wp = util.WidePath.init(self.gpa, r.chosen) catch return;
-        defer wp.deinit(self.gpa);
+        if (!util.exists(r.chosen)) return self.setStatus("That {s} no longer exists", .{if (r.chosen_kind == .folder) "folder" else "file"});
         switch (r.chosen_kind) {
-            .folder => self.openFolder(wp.slice()),
+            .folder => self.openFolder(r.chosen),
             .file => {
                 if (self.doc.doc != null) self.doc.pushHistory();
-                self.openFile(wp.slice());
+                self.openFile(r.chosen);
             },
         }
     }
@@ -936,16 +905,14 @@ pub const App = struct {
     // ------------------------------------------------------------ files
 
     /// The folder links, stylesheets and the wiki index are relative to.
-    fn setRootUtf8(self: *App, dir: []const u8) void {
-        var wp = util.WidePath.init(self.gpa, dir) catch return;
-        defer wp.deinit(self.gpa);
-        self.doc.setRoot(wp.slice());
+    fn setRoot(self: *App, dir: []const u8) void {
+        self.doc.setRoot(dir);
         self.index.setRoot(dir);
         self.search_panel.rerun();
     }
 
     fn onFilesRoot(self: *App, t: *filetree.FileTree) void {
-        self.setRootUtf8(t.folder());
+        self.setRoot(t.folder());
         self.syncWatches();
     }
 
@@ -956,10 +923,9 @@ pub const App = struct {
         const root = self.file_tree.folder();
         // A whole drive with its subfolders changes all the time: only its top level.
         self.root_watch.set(self.platform, root, .{ .subtree = root.len > 3, .debounce_ms = 200 }, .of(App, self, onRootChanged));
-        const doc_u8 = util.wideToUtf8Alloc(self.gpa, self.doc.docPath()) catch return;
-        defer self.gpa.free(doc_u8);
-        const dir = if (std.mem.lastIndexOfScalar(u8, doc_u8, '\\')) |i| doc_u8[0..if (i == 2) 3 else i] else doc_u8[0..0];
-        const inside = root.len > 0 and util.isUnderUtf8(dir, root) and (root.len > 3 or util.eqlPathUtf8(dir, root));
+        const doc = self.doc.docPath();
+        const dir = if (std.mem.lastIndexOfScalar(u8, doc, '\\')) |i| doc[0..if (i == 2) 3 else i] else doc[0..0];
+        const inside = root.len > 0 and util.isUnder(dir, root) and (root.len > 3 or util.eqlPath(dir, root));
         self.doc_watch.set(self.platform, if (inside) "" else dir, .{ .debounce_ms = 200 }, .of(App, self, onDocFolderChanged));
     }
 
@@ -980,19 +946,17 @@ pub const App = struct {
     }
 
     fn onFileChosen(self: *App, t: *filetree.FileTree) void {
-        var wp = util.WidePath.init(self.gpa, t.chosen) catch return;
-        defer wp.deinit(self.gpa);
-        if (util.eqlPath(wp.slice(), self.doc.docPath())) return;
+        if (util.eqlPath(t.chosen, self.doc.docPath())) return;
         self.doc.pushHistory();
-        self.openFile(wp.slice());
+        self.openFile(t.chosen);
     }
 
-    fn findByName(ctx: *anyopaque, name: []const u16, buf: *[util.max_path]u16) ?[:0]const u16 {
+    fn findByName(ctx: *anyopaque, name: []const u8, buf: []u8) ?[]const u8 {
         const self: *App = @ptrCast(@alignCast(ctx));
-        const name_u8 = util.wideToUtf8Alloc(self.gpa, name) catch return null;
-        defer self.gpa.free(name_u8);
-        const p = self.index.findByName(name_u8) orelse return null;
-        return util.utf8ToUtf16z(p, buf);
+        const p = self.index.findByName(name) orelse return null;
+        if (p.len > buf.len) return null;
+        @memcpy(buf[0..p.len], p);
+        return buf[0..p.len];
     }
 
     /// Ctrl+Shift+F: the Search tab, the selection (a short one, on one line) as the query.
@@ -1011,11 +975,9 @@ pub const App = struct {
 
     fn onSearchJump(self: *App, p: *searchpanel.SearchPanel) void {
         const j = p.jump;
-        var wp = util.WidePath.init(self.gpa, j.path) catch return;
-        defer wp.deinit(self.gpa);
         self.doc.pushHistory();
-        if (!util.eqlPath(wp.slice(), self.doc.docPath())) {
-            if (!self.doc.loadFile(wp.slice(), false)) return self.setStatus("Can't read the file", .{});
+        if (!util.eqlPath(j.path, self.doc.docPath())) {
+            if (!self.doc.loadFile(j.path, false)) return self.setStatus("Can't read the file", .{});
         }
         self.doc.jumpToSourceMatch(j.byte_offset, j.query, j.before, j.after);
     }
@@ -1045,8 +1007,7 @@ pub const App = struct {
     // ------------------------------------------------------------ warnings
 
     fn onDocWarnings(self: *App, d: *DocView) void {
-        const path = util.utf16ToUtf8Buf(d.docPath(), &self.warn_path);
-        self.warn_bar.refresh(d.warningList(), path, self.ui.theme.is_dark);
+        self.warn_bar.refresh(d.warningList(), d.docPath(), self.ui.theme.is_dark);
     }
 
     fn onWarningJump(self: *App, bar: *warnbar.Bar) void {
@@ -1152,10 +1113,9 @@ pub const App = struct {
     /// "name — rubrikator · mode · timings" (with --trace: the startup marks and paint time).
     fn updateTitle(self: *App) void {
         const win = self.ui.window orelse return;
-        var name_buf: [512]u8 = undefined;
         const shown = self.doc.docPath();
-        const name_start = if (std.mem.lastIndexOfScalar(u16, shown, '\\')) |i| i + 1 else 0;
-        const name = util.utf16ToUtf8Buf(shown[name_start..], &name_buf);
+        const name_start = if (std.mem.lastIndexOfScalar(u8, shown, '\\')) |i| i + 1 else 0;
+        const name = shown[name_start..];
         const sep: []const u8 = if (name.len > 0) " \u{2014} " else "";
         var info_buf: [400]u8 = undefined;
         const info: []const u8 = if (self.doc.doc == null) "" else if (self.trace.on)
@@ -1244,7 +1204,7 @@ const Watch = struct {
 
     /// Watches `dir` (UTF-8; nothing when empty); keeps the current watch if it's the same.
     fn set(self: *Watch, platform: *lt.Platform, dir: []const u8, opts: lt.DirWatchOptions, task: lt.Task) void {
-        if (self.dw != null and self.subtree == opts.subtree and util.eqlPathUtf8(dir, self.path[0..self.len])) return;
+        if (self.dw != null and self.subtree == opts.subtree and util.eqlPath(dir, self.path[0..self.len])) return;
         self.stop();
         if (dir.len == 0 or dir.len > self.path.len) return;
         self.dw = platform.watchDirectory(dir, opts, task) catch null;
@@ -1373,34 +1333,32 @@ test "command line" {
 }
 
 test "relative folder link resolution and README lookup" {
-    var full: [util.max_path]u16 = undefined;
-    const base_doc = w.L("C:\\repo\\rubrikator\\README.md");
+    var full: [4096]u8 = undefined;
+    const base_doc = "C:\\repo\\rubrikator\\README.md";
 
     const sibling = DocView.resolveLocalFrom(base_doc, .{ .target = "../lattice" }, null, &full).?;
-    try std.testing.expectEqualSlices(u16, w.L("C:\\repo\\lattice"), sibling);
+    try std.testing.expectEqualStrings("C:\\repo\\lattice", sibling);
 
     const sub = DocView.resolveLocalFrom(base_doc, .{ .target = "docs/#section" }, null, &full).?;
-    const sub_u8 = try util.wideToUtf8Alloc(std.testing.allocator, sub);
-    defer std.testing.allocator.free(sub_u8);
-    try std.testing.expectEqualStrings("C:\\repo\\rubrikator\\docs", files.trimSlash(sub_u8));
+    try std.testing.expectEqualStrings("C:\\repo\\rubrikator\\docs", files.trimSlash(sub));
 
     const parent = DocView.resolveLocalFrom(base_doc, .{ .target = ".." }, null, &full).?;
-    try std.testing.expectEqualSlices(u16, w.L("C:\\repo"), parent);
+    try std.testing.expectEqualStrings("C:\\repo", parent);
 
     // Real workspace folders: root has README.md, docs/ has none.
-    const root_dir = util.fullPathUtf8Alloc(std.testing.allocator, ".").?;
+    const root_dir = util.fullPathAlloc(std.testing.allocator, ".").?;
     defer std.testing.allocator.free(root_dir);
     var doc_buf: [4096]u8 = undefined;
     const readme = App.findFolderDoc(root_dir, &doc_buf).?;
     try std.testing.expect(std.mem.endsWith(u8, readme, "\\README.md"));
 
-    const docs_dir = util.fullPathUtf8Alloc(std.testing.allocator, "docs").?;
+    const docs_dir = util.fullPathAlloc(std.testing.allocator, "docs").?;
     defer std.testing.allocator.free(docs_dir);
-    try std.testing.expect(util.isFolderUtf8(docs_dir));
+    try std.testing.expect(util.isFolder(docs_dir));
     try std.testing.expect(App.findFolderDoc(docs_dir, &doc_buf) == null);
 
     // Explorer `"%V"` on a drive root arrives as `D:"` due to `\"` quote escaping.
-    var nbuf: [util.max_path]u8 = undefined;
+    var nbuf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("D:\\", App.normalizeInputPath("D:\"", &nbuf));
     try std.testing.expectEqualStrings("notes", App.normalizeInputPath("notes", &nbuf));
 }

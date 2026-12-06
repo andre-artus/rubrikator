@@ -20,6 +20,7 @@ const qdiag = @import("qdiag");
 const qwin = @import("qwin");
 const warnings = @import("warnings.zig");
 const stylem = @import("style.zig");
+const util = @import("util.zig");
 
 /// Posted to the window when a decode or SVG build finishes; lParam is a *worker.Result.
 /// How the decoding thread hands a finished result to the UI thread: `func(ctx, result)`
@@ -165,7 +166,7 @@ const ParsedSvg = struct {
 
 const Entry = struct {
     id: u32,
-    path: [:0]u16, // owned
+    path: []u8, // owned UTF-8 path
     mtime: u64,
     info: wic.Info = .{ .w = 0, .h = 0, .orient = 1 },
     state: State,
@@ -211,7 +212,7 @@ const Entry = struct {
 
 const Ref = union(enum) { none, remote, missing, entry: u32 };
 
-pub const Resolver = *const fn (src: []const u8, buf: *[w.MAX_PATH_W]u16) ?[:0]const u16;
+pub const Resolver = *const fn (src: []const u8, buf: []u8) ?[]const u8;
 
 pub const Store = struct {
     started: bool = false,
@@ -317,11 +318,7 @@ pub const Store = struct {
     /// True if any loaded local image file's modification time changed on disk (for live reload).
     pub fn filesChanged(s: *const Store) bool {
         for (s.entries.items) |e| {
-            var attrs: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
-            const mt: u64 = if (w.GetFileAttributesExW(e.path, 0, &attrs) != 0)
-                w.filetimeTicks(attrs.ftLastWriteTime)
-            else
-                0;
+            const mt = util.lastWriteTime(e.path);
             if (mt != e.mtime) return true;
         }
         return false;
@@ -338,18 +335,17 @@ pub const Store = struct {
 
     fn refFor(s: *Store, src: []const u8, resolve: Resolver, old: *std.ArrayList(Entry)) Ref {
         if (dm.schemeOf(src) != null) return .remote;
-        var buf: [w.MAX_PATH_W]u16 = undefined;
+        var buf: [4096]u8 = undefined;
         const path = resolve(src, &buf) orelse return .missing;
 
-        var attrs: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
-        const exists = w.GetFileAttributesExW(path, 0, &attrs) != 0;
-        const mtime = if (exists) w.filetimeTicks(attrs.ftLastWriteTime) else 0;
+        const mtime = util.lastWriteTime(path);
+        const exists = mtime != 0 or util.exists(path);
 
         // Same image used twice in this document?
-        for (s.entries.items, 0..) |e, i| if (std.mem.eql(u16, e.path, path)) return .{ .entry = @intCast(i) };
+        for (s.entries.items, 0..) |e, i| if (std.mem.eql(u8, e.path, path)) return .{ .entry = @intCast(i) };
         // Unchanged since the previous load? Keep it (and its bitmap / SVG document & drawing).
         for (old.items) |*e| {
-            if (!e.taken and e.mtime == mtime and std.mem.eql(u16, e.path, path)) {
+            if (!e.taken and e.mtime == mtime and std.mem.eql(u8, e.path, path)) {
                 e.taken = true;
                 s.entries.append(gpa, e.*) catch {
                     e.taken = false;
@@ -361,7 +357,7 @@ pub const Store = struct {
 
         var e: Entry = .{
             .id = s.next_id,
-            .path = gpa.dupeSentinel(u16, path, 0) catch return .missing,
+            .path = gpa.dupe(u8, path) catch return .missing,
             .mtime = mtime,
             .state = .missing,
         };
@@ -462,17 +458,14 @@ pub const Store = struct {
     pub fn collectWarnings(s: *const Store, doc: *const dm.Doc, out: *warnings.List) void {
         for (s.entries.items, 0..) |e, entry_idx| {
             if (!e.svg or e.diags.len == 0) continue;
-            var name_buf: [260]u8 = undefined;
-            const origin = basenameUtf8(e.path, &name_buf);
-            var full_buf: [1024]u8 = undefined;
-            const full_path = utf16PathToUtf8(e.path, &full_buf);
+            const origin = basenameUtf8(e.path);
             const block = firstBlockForEntry(s, doc, @intCast(entry_idx));
             for (e.diags) |d| {
                 out.add(.{
                     .source = .svg,
                     .kind = d.kind,
                     .origin = origin,
-                    .file = full_path,
+                    .file = e.path,
                     .location = d.location,
                     .message = d.message,
                     .fallback = d.fallback,
@@ -692,9 +685,10 @@ pub const Store = struct {
 
     /// UTF-8 basename of `image_index` for display in UI chrome (e.g. the SVG lightbox).
     pub fn nameUtf8(s: *const Store, image_index: u32, buf: []u8) []const u8 {
+        _ = buf;
         if (image_index >= s.refs.items.len) return "image.svg";
         return switch (s.refs.items[image_index]) {
-            .entry => |i| basenameUtf8(s.entries.items[i].path, buf),
+            .entry => |i| basenameUtf8(s.entries.items[i].path),
             else => "image.svg",
         };
     }
@@ -875,29 +869,21 @@ fn hasScheme(href: []const u8) bool {
 
 /// Resolves relative `<image href="...">` references next to the SVG file (local files only).
 const DirResolver = struct {
-    dir: []const u16,
+    dir: []const u8,
 
     fn read(ctx_ptr: ?*anyopaque, href: []const u8, alloc: std.mem.Allocator) ?[]u8 {
         const self: *const DirResolver = @ptrCast(@alignCast(ctx_ptr orelse return null));
         if (href.len == 0 or hasScheme(href)) return null;
-        var buf: [w.MAX_PATH_W]u16 = undefined;
-        if (self.dir.len + 1 >= buf.len) return null;
-        @memcpy(buf[0..self.dir.len], self.dir);
-        var n = self.dir.len;
-        if (n > 0 and buf[n - 1] != '\\' and buf[n - 1] != '/') {
-            buf[n] = '\\';
-            n += 1;
-        }
-        const rem: c_int = @intCast(buf.len - n - 1);
-        if (rem <= 0) return null;
-        const added = w.MultiByteToWideChar(w.CP_UTF8, 0, href.ptr, @intCast(href.len), buf[n..].ptr, rem);
-        if (added <= 0) return null;
-        for (buf[n .. n + @as(usize, @intCast(added))]) |*ch| if (ch.* == '/') {
+        const sep: usize = if (self.dir.len > 0 and self.dir[self.dir.len - 1] != '\\' and self.dir[self.dir.len - 1] != '/') 1 else 0;
+        const joined = alloc.alloc(u8, self.dir.len + sep + href.len) catch return null;
+        defer alloc.free(joined);
+        @memcpy(joined[0..self.dir.len], self.dir);
+        if (sep == 1) joined[self.dir.len] = '\\';
+        @memcpy(joined[self.dir.len + sep ..], href);
+        for (joined[self.dir.len + sep ..]) |*ch| if (ch.* == '/') {
             ch.* = '\\';
         };
-        const total = n + @as(usize, @intCast(added));
-        buf[total] = 0;
-        return readFileAlloc(buf[0..total :0], alloc);
+        return readFileAlloc(joined, alloc);
     }
 };
 
@@ -911,7 +897,7 @@ const SvgBuild = struct {
 /// vector `qdraw.Drawing` on the background worker thread.
 fn buildSvg(
     sv: *SvgWorker,
-    path: [:0]const u16,
+    path: []const u8,
     existing_doc: ?*const ParsedSvg,
     dark: bool,
     fg: d2d.ColorF,
@@ -949,7 +935,7 @@ fn buildSvg(
     var build_diags: qdiag.Diagnostics = .init(gpa);
     defer build_diags.deinit();
 
-    const dir_end = std.mem.lastIndexOfAny(u16, path, &.{ '\\', '/' }) orelse 0;
+    const dir_end = std.mem.lastIndexOfAny(u8, path, "\\/") orelse 0;
     var resolver_ctx: DirResolver = .{ .dir = path[0..dir_end] };
     const built = parsed.doc.build(gpa, &sv.ctx.?, .{
         .theme = .{
@@ -990,7 +976,7 @@ fn buildSvg(
 const worker = struct {
     const Job = struct {
         id: u32,
-        path: [:0]u16,
+        path: []u8,
         svg: bool = false,
         svg_doc: ?*ParsedSvg = null,
         dark: bool = false,
@@ -1080,7 +1066,7 @@ const worker = struct {
 
     fn push(
         id: u32,
-        path: [:0]const u16,
+        path: []const u8,
         svg: bool,
         svg_doc: ?*ParsedSvg,
         dark: bool,
@@ -1088,7 +1074,7 @@ const worker = struct {
         vars: []const qsvg.Theme.Variable,
         theme_sig: u64,
     ) void {
-        const copy = gpa.dupeSentinel(u16, path, 0) catch {
+        const copy = gpa.dupe(u8, path) catch {
             if (svg_doc) |p| p.release();
             return;
         };
@@ -1177,31 +1163,10 @@ const worker = struct {
     }
 };
 
-fn utf16PathToUtf8(path: []const u16, buf: []u8) []const u8 {
-    var out_len: usize = 0;
-    var it = std.unicode.Utf16LeIterator.init(path);
-    while (it.nextCodepoint() catch null) |cp| {
-        var tmp: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &tmp) catch continue;
-        if (out_len + n > buf.len) break;
-        @memcpy(buf[out_len..][0..n], tmp[0..n]);
-        out_len += n;
-    }
-    return buf[0..out_len];
-}
-
-fn basenameUtf8(path: []const u16, buf: []u8) []const u8 {
-    const start = if (std.mem.lastIndexOfAny(u16, path, &.{ '\\', '/' })) |i| i + 1 else 0;
-    var out_len: usize = 0;
-    var it = std.unicode.Utf16LeIterator.init(path[start..]);
-    while (it.nextCodepoint() catch null) |cp| {
-        var tmp: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &tmp) catch continue;
-        if (out_len + n > buf.len) break;
-        @memcpy(buf[out_len..][0..n], tmp[0..n]);
-        out_len += n;
-    }
-    return if (out_len > 0) buf[0..out_len] else "image.svg";
+fn basenameUtf8(path: []const u8) []const u8 {
+    const start = if (std.mem.lastIndexOfAny(u8, path, "\\/")) |i| i + 1 else 0;
+    const base = path[start..];
+    return if (base.len > 0) base else "image.svg";
 }
 
 fn firstBlockForEntry(s: *const Store, doc: *const dm.Doc, entry_idx: u32) ?u32 {
@@ -1224,19 +1189,18 @@ fn firstBlockForEntry(s: *const Store, doc: *const dm.Doc, entry_idx: u32) ?u32 
 
 // ---------------------------------------------------------------- SVG helpers
 
-fn isSvg(path: []const u16) bool {
+fn isSvg(path: []const u8) bool {
     if (path.len < 4) return false;
-    const ext = path[path.len - 4 ..];
-    const want = [_]u16{ '.', 's', 'v', 'g' };
-    for (ext, want) |c, x| if ((if (c >= 'A' and c <= 'Z') c + 32 else c) != x) return false;
-    return true;
+    return std.ascii.eqlIgnoreCase(path[path.len - 4 ..], ".svg");
 }
 
 /// Reads just the first 4 KB of an SVG to probe its root `<svg>` dimensions without
 /// reading multi-megabyte embedded images or paths on the UI thread; falls back to the
 /// full file if `<svg ...>` extends past 4 KB (e.g. long XML comments or DOCTYPE).
-fn probeSvgSize(path: [:0]const u16) ?[2]u32 {
-    const h = w.CreateFileW(path, w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, 0, null);
+fn probeSvgSize(path: []const u8) ?[2]u32 {
+    var wp = util.WidePath.init(gpa, path) catch return null;
+    defer wp.deinit(gpa);
+    const h = w.CreateFileW(wp.slice(), w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, 0, null);
     if (h == w.INVALID_HANDLE_VALUE) return null;
     var head: [4096]u8 = undefined;
     var got: u32 = 0;
@@ -1262,12 +1226,14 @@ fn hasClosedSvgStartTag(bytes: []const u8) bool {
     return false;
 }
 
-fn readFile(path: [:0]const u16) ?[]u8 {
+fn readFile(path: []const u8) ?[]u8 {
     return readFileAlloc(path, gpa);
 }
 
-fn readFileAlloc(path: [:0]const u16, alloc: std.mem.Allocator) ?[]u8 {
-    const h = w.CreateFileW(path, w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, 0, null);
+fn readFileAlloc(path: []const u8, alloc: std.mem.Allocator) ?[]u8 {
+    var wp = util.WidePath.init(alloc, path) catch return null;
+    defer wp.deinit(alloc);
+    const h = w.CreateFileW(wp.slice(), w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, 0, null);
     if (h == w.INVALID_HANDLE_VALUE) return null;
     defer _ = w.CloseHandle(h);
     var size: i64 = 0;
@@ -1388,7 +1354,7 @@ test "SVG parse once, rebuild on theme/variable change without re-parsing, and p
     const light_vars = [_]qsvg.Theme.Variable{.{ .name = "--accent", .value = "#ff0000" }};
     const dark_vars = [_]qsvg.Theme.Variable{.{ .name = "--accent", .value = "#00ff00" }};
 
-    const res_light = buildSvg(&sv, w.L("inline.svg"), parsed, false, .{ .r = 0.1, .g = 0.1, .b = 0.1 }, &light_vars);
+    const res_light = buildSvg(&sv, "inline.svg", parsed, false, .{ .r = 0.1, .g = 0.1, .b = 0.1 }, &light_vars);
     defer freeDiags(res_light.diags);
     try std.testing.expectEqual(@as(?*ParsedSvg, null), res_light.parsed); // reused existing ParsedSvg
     const d_light = res_light.drawing orelse return error.TestUnexpectedResult;
@@ -1398,7 +1364,7 @@ test "SVG parse once, rebuild on theme/variable change without re-parsing, and p
     }
     try std.testing.expect(res_light.diags.len >= 1); // parse diagnostic preserved on rebuild
 
-    const res_dark = buildSvg(&sv, w.L("inline.svg"), parsed, true, .{ .r = 0.9, .g = 0.9, .b = 0.9 }, &dark_vars);
+    const res_dark = buildSvg(&sv, "inline.svg", parsed, true, .{ .r = 0.9, .g = 0.9, .b = 0.9 }, &dark_vars);
     defer freeDiags(res_dark.diags);
     const d_dark = res_dark.drawing orelse return error.TestUnexpectedResult;
     defer {
@@ -1432,15 +1398,15 @@ test "build sample SVGs and play directly onto RenderTarget (GPU + software) wit
     try std.testing.expect(d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &d2f)));
     defer d2d.release(d2f.?);
 
-    const paths = [_][:0]const u16{
-        w.L("samples\\images\\ok.svg"),
-        w.L("samples\\images\\warn.svg"),
-        w.L("samples\\images\\badge.svg"),
-        w.L("samples\\images\\logo.svg"),
-        w.L("samples\\images\\fractions.svg"),
-        w.L("samples\\images\\features.svg"),
-        w.L("samples\\images\\labelled.svg"),
-        w.L("samples\\project\\diagram.svg"),
+    const paths = [_][]const u8{
+        "samples\\images\\ok.svg",
+        "samples\\images\\warn.svg",
+        "samples\\images\\badge.svg",
+        "samples\\images\\logo.svg",
+        "samples\\images\\fractions.svg",
+        "samples\\images\\features.svg",
+        "samples\\images\\labelled.svg",
+        "samples\\project\\diagram.svg",
     };
 
     var store: Store = .{};
@@ -1460,7 +1426,7 @@ test "build sample SVGs and play directly onto RenderTarget (GPU + software) wit
 
         try store.entries.append(gpa, .{
             .id = @intCast(idx + 1),
-            .path = try gpa.dupeSentinel(u16, p, 0),
+            .path = try gpa.dupe(u8, p),
             .mtime = 1,
             .info = .{ .w = sz[0], .h = sz[1], .orient = 1 },
             .state = .ready,
@@ -1488,7 +1454,7 @@ test "build sample SVGs and play directly onto RenderTarget (GPU + software) wit
     const filter_idx: u32 = @intCast(store.entries.items.len);
     try store.entries.append(gpa, .{
         .id = filter_idx + 1,
-        .path = try gpa.dupeSentinel(u16, w.L("filter.svg"), 0),
+        .path = try gpa.dupe(u8, "filter.svg"),
         .mtime = 1,
         .info = .{ .w = 120, .h = 80, .orient = 1 },
         .state = .ready,

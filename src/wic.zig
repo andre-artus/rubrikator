@@ -1,8 +1,10 @@
 //! Minimal hand-written Windows Imaging Component bindings: decode a file to
 //! premultiplied BGRA pixels, optionally scaled and rotated (EXIF orientation).
 
+const std = @import("std");
 const w = @import("win32.zig");
 const d2d = @import("d2d.zig");
+const util = @import("util.zig");
 const GUID = d2d.GUID;
 const HRESULT = w.HRESULT;
 const Pad = ?*const anyopaque;
@@ -136,8 +138,10 @@ pub const Info = struct {
     orient: u8, // EXIF orientation 1..8
 };
 
-fn openFrame(f: *Factory, path: [:0]const u16, decoder: *?*Decoder) ?*Frame {
-    if (!d2d.succeeded(f.vtbl.CreateDecoderFromFilename(f, path, null, w.GENERIC_READ, DecodeMetadataCacheOnDemand, decoder))) return null;
+fn openFrame(f: *Factory, path: []const u8, decoder: *?*Decoder) ?*Frame {
+    var wp = util.WidePath.init(std.heap.smp_allocator, path) catch return null;
+    defer wp.deinit(std.heap.smp_allocator);
+    if (!d2d.succeeded(f.vtbl.CreateDecoderFromFilename(f, wp.slice(), null, w.GENERIC_READ, DecodeMetadataCacheOnDemand, decoder))) return null;
     var frame: ?*Frame = null;
     if (!d2d.succeeded(decoder.*.?.vtbl.GetFrame(decoder.*.?, 0, &frame))) return null;
     return frame;
@@ -163,7 +167,7 @@ fn orientation(frame: *Frame) u8 {
 }
 
 /// Reads just the header: displayed size and orientation.
-pub fn probe(f: *Factory, path: [:0]const u16) ?Info {
+pub fn probe(f: *Factory, path: []const u8) ?Info {
     var decoder: ?*Decoder = null;
     defer if (decoder) |dec| d2d.release(dec);
     const frame = openFrame(f, path, &decoder) orelse return null;
@@ -178,7 +182,7 @@ pub const Pixels = struct { data: []u8, w: u32, h: u32 };
 
 /// Decodes to premultiplied BGRA, downscaled so the longest side is at most `max_side`,
 /// and rotated/flipped upright. `alloc` must be thread-safe if called off the UI thread.
-pub fn decode(f: *Factory, path: [:0]const u16, max_side: u32, alloc: @import("std").mem.Allocator) ?Pixels {
+pub fn decode(f: *Factory, path: []const u8, max_side: u32, alloc: std.mem.Allocator) ?Pixels {
     var decoder: ?*Decoder = null;
     defer if (decoder) |dec| d2d.release(dec);
     const frame = openFrame(f, path, &decoder) orelse return null;

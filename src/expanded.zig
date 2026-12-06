@@ -35,14 +35,14 @@ pub const Store = struct {
     }
 
     pub fn lookup(self: *const Store, root: []const u8) ?*const Root {
-        for (self.roots.items) |*r| if (util.eqlPathUtf8(r.path, root)) return r;
+        for (self.roots.items) |*r| if (util.eqlPath(r.path, root)) return r;
         return null;
     }
 
     /// Records the folders expanded under `root` (full UTF-8 paths; those not under it are
     /// skipped), putting `root` first.
     pub fn remember(self: *Store, root: []const u8, expanded: []const []const u8) void {
-        for (self.roots.items, 0..) |*r, i| if (util.eqlPathUtf8(r.path, root)) {
+        for (self.roots.items, 0..) |*r, i| if (util.eqlPath(r.path, root)) {
             var old = self.roots.orderedRemove(i);
             old.deinit(self.gpa);
             break;
@@ -51,7 +51,7 @@ pub const Store = struct {
         var r: Root = .{ .path = self.gpa.dupe(u8, root) catch return };
         for (expanded) |full| {
             if (r.rels.items.len >= max_rels) break;
-            if (full.len <= root.len + 1 or !util.isUnderUtf8(full, root)) continue;
+            if (full.len <= root.len + 1 or !util.isUnder(full, root)) continue;
             const start = if (root[root.len - 1] == '\\') root.len else root.len + 1;
             const rel = self.gpa.dupe(u8, full[start..]) catch continue;
             r.rels.append(self.gpa, rel) catch self.gpa.free(rel);

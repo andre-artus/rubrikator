@@ -2242,11 +2242,10 @@ test "view paints block and inline SVGs directly onto Direct2D across zooms and 
     defer doc.deinit();
 
     const resolve = struct {
-        fn f(rel: []const u8, buf: *[w32.MAX_PATH_W]u16) ?[:0]const u16 {
-            if (rel.len + 1 >= buf.len) return null;
+        fn f(rel: []const u8, buf: []u8) ?[]const u8 {
+            if (rel.len > buf.len) return null;
             for (rel, 0..) |c, i| buf[i] = if (c == '/') '\\' else c;
-            buf[rel.len] = 0;
-            return buf[0..rel.len :0];
+            return buf[0..rel.len];
         }
     }.f;
 

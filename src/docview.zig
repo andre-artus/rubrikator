@@ -4,7 +4,7 @@
 //! transform. A lattice ScrollBar scrolls it; widget timers drive the background layout of
 //! large documents.
 //!
-//! Paths are UTF-16 here, as in the renderer; the app converts at the boundary.
+//! File paths are UTF-8 throughout; document text remains UTF-16 for DirectWrite.
 
 const std = @import("std");
 const lt = @import("lattice");
@@ -27,13 +27,13 @@ const gpa = std.heap.smp_allocator;
 /// The one document control (the image resolver and the decoder's results find it here).
 var instance: ?*DocView = null;
 
-pub const WatchedFile = struct { path: [:0]u16, mtime: u64 };
+pub const WatchedFile = struct { path: []u8, mtime: u64 };
 /// A place to go back to: the file and where it was scrolled.
-pub const HistoryEntry = struct { path: []u16, scroll: f32, place: ?view.Place = null };
+pub const HistoryEntry = struct { path: []u8, scroll: f32, place: ?view.Place = null };
 /// Finds a file by name under the opened folder (wiki links): fills `buf`, returns the path.
 pub const FindByName = struct {
     ctx: *anyopaque,
-    func: *const fn (ctx: *anyopaque, name: []const u16, buf: *[util.max_path]u16) ?[:0]const u16,
+    func: *const fn (ctx: *anyopaque, name: []const u8, buf: []u8) ?[]const u8,
 };
 
 pub const DocView = struct {
@@ -50,15 +50,15 @@ pub const DocView = struct {
     dialect: dm.Dialect = .github,
     dark: bool = false,
 
-    /// The document's full path, NUL-terminated (path_len 0: none).
-    path: [util.max_path]u16 = undefined,
+    /// The document's full UTF-8 path (path_len 0: none).
+    path: [4096]u8 = undefined,
     path_len: usize = 0,
     file_time: u64 = 0,
     file_size: u64 = 0,
     file_utf16: bool = false,
     /// The folder the Files tree shows: project stylesheets and macros are looked for from
-    /// the document's folder up to here (empty: the document's folder only).
-    root: [util.max_path]u16 = undefined,
+    /// the document's folder up to here (empty: the document's folder only), UTF-8.
+    root: [4096]u8 = undefined,
     root_len: usize = 0,
     /// Stylesheets and macro files in use, for live reload.
     watched: std.ArrayList(WatchedFile) = .empty,
@@ -172,7 +172,7 @@ pub const DocView = struct {
     on_warnings: lt.Callback(*DocView) = .none,
     /// A link to a local folder was followed (`open_folder`, valid during the call).
     on_open_folder: lt.Callback(*DocView) = .none,
-    open_folder: [:0]const u16 = &.{},
+    open_folder: []const u8 = "",
 
     const vtable: lt.core.VTable = .{
         .destroy = destroy,
@@ -251,13 +251,13 @@ pub const DocView = struct {
         return &self.doc_style.computed.palette;
     }
 
-    /// The document's path (empty when none is open).
-    pub fn docPath(self: *const DocView) []const u16 {
+    /// The document's UTF-8 path (empty when none is open).
+    pub fn docPath(self: *const DocView) []const u8 {
         return self.path[0..self.path_len];
     }
 
-    pub fn setRoot(self: *DocView, root: []const u16) void {
-        const n = @min(root.len, self.root.len - 1);
+    pub fn setRoot(self: *DocView, root: []const u8) void {
+        const n = @min(root.len, self.root.len);
         @memcpy(self.root[0..n], root[0..n]);
         self.root_len = n;
     }
@@ -430,36 +430,36 @@ pub const DocView = struct {
 
     // ------------------------------------------------------------ loading
 
-    /// Reads, parses and shows `path`. `keep_scroll`: a reload (live reload, F5, another
+    /// Reads, parses and shows `path` (UTF-8). `keep_scroll`: a reload (live reload, F5, another
     /// mode), keeping the place.
-    pub fn loadFile(self: *DocView, path: []const u16, keep_scroll: bool) bool {
-        if (path.len >= self.path.len) return false;
-        var pathz: [util.max_path]u16 = undefined;
-        @memcpy(pathz[0..path.len], path);
-        pathz[path.len] = 0;
-        const z = pathz[0..path.len :0];
+    pub fn loadFile(self: *DocView, path: []const u8, keep_scroll: bool) bool {
+        if (path.len > self.path.len) return false;
+        // Copy locally in case `path` aliases `self.path` (e.g. reload()).
+        var path_copy: [4096]u8 = undefined;
+        @memcpy(path_copy[0..path.len], path);
+        const file_path = path_copy[0..path.len];
 
         var file_is_utf16 = false;
-        const src = util.readFileUtf8(gpa, z, &file_is_utf16) orelse {
+        const src = util.readFileUtf8(gpa, file_path, &file_is_utf16) orelse {
             self.error_msg = "Could not read the file.";
             self.base.invalidate();
             return false;
         };
         defer gpa.free(src);
-        const stats = tasks.readFileStats(z);
+        const stats = tasks.readFileStats(file_path);
 
         const t0 = util.qpc();
         const dialect = self.dialect_override orelse dm.Dialect.detect(src);
         const FolderCheck = struct {
-            doc_path: []const u16,
+            doc_path: []const u8,
             fn isFolder(ctx: *const anyopaque, target: []const u8) bool {
                 const fc: *const @This() = @ptrCast(@alignCast(ctx));
-                var full: [util.max_path]u16 = undefined;
+                var full: [4096]u8 = undefined;
                 const resolved = resolveLocalFrom(fc.doc_path, .{ .target = target }, null, &full) orelse return false;
                 return util.isFolder(resolved);
             }
         };
-        const fc: FolderCheck = .{ .doc_path = z };
+        const fc: FolderCheck = .{ .doc_path = file_path };
         const d = dm.parseWith(gpa, src, dialect, .{
             .is_folder = .{ .ctx = &fc, .isFolder = FolderCheck.isFolder },
         }) catch {
@@ -476,9 +476,9 @@ pub const DocView = struct {
         self.dialect = dialect;
         self.error_msg = null;
         self.bad_utf8 = dm.checkUtf8(src);
-        @memcpy(self.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
-        self.path_len = path.len;
-        self.file_time = if (stats) |st| st.mtime else util.lastWriteTime(z);
+        @memcpy(self.path[0..file_path.len], file_path);
+        self.path_len = file_path.len;
+        self.file_time = if (stats) |st| st.mtime else util.lastWriteTime(file_path);
         self.file_size = if (stats) |st| st.size else src.len;
         self.file_utf16 = file_is_utf16;
         self.on_before_load.call(self);
@@ -604,8 +604,8 @@ pub const DocView = struct {
         self.watched.clearRetainingCapacity();
     }
 
-    fn watch(self: *DocView, path: [:0]const u16) void {
-        const dup = gpa.dupeSentinel(u16, path, 0) catch return;
+    fn watch(self: *DocView, path: []const u8) void {
+        const dup = gpa.dupe(u8, path) catch return;
         self.watched.append(gpa, .{ .path = dup, .mtime = util.lastWriteTime(path) }) catch gpa.free(dup);
     }
 
@@ -619,7 +619,7 @@ pub const DocView = struct {
     /// changed on disk since it was loaded.
     pub fn changedOnDisk(self: *DocView) bool {
         if (self.path_len == 0) return false;
-        const t = util.lastWriteTime(self.path[0..self.path_len :0]);
+        const t = util.lastWriteTime(self.docPath());
         if (t == 0) return false; // mid-save (deleted and not yet written again)
         return t != self.file_time or self.watchedChanged() or self.imgs.filesChanged();
     }
@@ -643,12 +643,12 @@ pub const DocView = struct {
         var missing: std.ArrayList([]const u8) = .empty;
         defer missing.deinit(gpa);
 
-        if (self.findProjectFile(L("\\rubrikator.css"))) |proj| {
+        if (self.findProjectFile("\\rubrikator.css")) |proj| {
             defer gpa.free(proj);
             _ = self.addSheet(&sheets, &path_bufs, "rubrikator.css", proj);
         }
         for (d.meta.css) |rel| {
-            var buf: [util.max_path]u16 = undefined;
+            var buf: [4096]u8 = undefined;
             const resolved = self.resolveLocal(.{ .target = rel }, &buf) orelse {
                 missing.append(gpa, rel) catch {};
                 continue;
@@ -659,16 +659,18 @@ pub const DocView = struct {
         self.applyStyle();
     }
 
-    fn addSheet(self: *DocView, sheets: *std.ArrayList(stylem.SourceSheet), path_bufs: *std.ArrayList([]u8), name: []const u8, path: [:0]const u16) bool {
+    fn addSheet(self: *DocView, sheets: *std.ArrayList(stylem.SourceSheet), path_bufs: *std.ArrayList([]u8), name: []const u8, path: []const u8) bool {
         const bytes = util.readFileUtf8(gpa, path, null) orelse return false;
         self.watch(path);
-        var u8buf: [1024]u8 = undefined;
-        var p8: []const u8 = "";
-        if (gpa.dupe(u8, util.utf16ToUtf8Buf(path, &u8buf))) |dup| {
-            path_bufs.append(gpa, dup) catch gpa.free(dup);
-            p8 = dup;
-        } else |_| {}
-        sheets.append(gpa, .{ .name = name, .path = p8, .bytes = bytes }) catch gpa.free(bytes);
+        const dup_opt: ?[]u8 = gpa.dupe(u8, path) catch null;
+        const owned_path: []const u8 = if (dup_opt) |dup| blk: {
+            path_bufs.append(gpa, dup) catch {
+                gpa.free(dup);
+                break :blk "";
+            };
+            break :blk dup;
+        } else "";
+        sheets.append(gpa, .{ .name = name, .path = owned_path, .bytes = bytes }) catch gpa.free(bytes);
         return true;
     }
 
@@ -685,12 +687,12 @@ pub const DocView = struct {
         var missing: std.ArrayList([]const u8) = .empty;
         defer missing.deinit(gpa);
 
-        if (self.findProjectFile(L("\\macros.tex"))) |proj| {
+        if (self.findProjectFile("\\macros.tex")) |proj| {
             defer gpa.free(proj);
             _ = self.addMacros(&sources, &owned, "macros.tex", proj);
         }
         for (d.meta.macros) |rel| {
-            var buf: [util.max_path]u16 = undefined;
+            var buf: [4096]u8 = undefined;
             const resolved = self.resolveLocal(.{ .target = rel }, &buf) orelse {
                 missing.append(gpa, rel) catch {};
                 continue;
@@ -698,114 +700,105 @@ pub const DocView = struct {
             if (!self.addMacros(&sources, &owned, rel, resolved)) missing.append(gpa, rel) catch {};
         }
         if (d.meta.header_includes.len > 0) {
-            var dbuf: [1024]u8 = undefined;
-            var dp: []const u8 = "";
-            if (gpa.dupe(u8, util.utf16ToUtf8Buf(self.docPath(), &dbuf))) |dup| {
-                owned.append(gpa, dup) catch gpa.free(dup);
-                dp = dup;
-            } else |_| {}
-            sources.append(gpa, .{ .name = "header-includes", .path = dp, .bytes = d.meta.header_includes }) catch {};
+            sources.append(gpa, .{ .name = "header-includes", .path = self.docPath(), .bytes = d.meta.header_includes }) catch {};
         }
         math.setDocumentConfig(d.meta.math_font orelse self.doc_style.computed.math_font, sources.items, missing.items);
     }
 
-    fn addMacros(self: *DocView, sources: *std.ArrayList(math.MacroSource), owned: *std.ArrayList([]u8), name: []const u8, path: [:0]const u16) bool {
+    fn addMacros(self: *DocView, sources: *std.ArrayList(math.MacroSource), owned: *std.ArrayList([]u8), name: []const u8, path: []const u8) bool {
         const bytes = util.readFileUtf8(gpa, path, null) orelse return false;
         self.watch(path);
         owned.append(gpa, bytes) catch {
             gpa.free(bytes);
             return false;
         };
-        var u8buf: [1024]u8 = undefined;
-        var p8: []const u8 = "";
-        if (gpa.dupe(u8, util.utf16ToUtf8Buf(path, &u8buf))) |dup| {
-            owned.append(gpa, dup) catch gpa.free(dup);
-            p8 = dup;
-        } else |_| {}
-        sources.append(gpa, .{ .name = name, .path = p8, .bytes = bytes }) catch {};
+        const dup_opt: ?[]u8 = gpa.dupe(u8, path) catch null;
+        const owned_path: []const u8 = if (dup_opt) |dup| blk: {
+            owned.append(gpa, dup) catch {
+                gpa.free(dup);
+                break :blk "";
+            };
+            break :blk dup;
+        } else "";
+        sources.append(gpa, .{ .name = name, .path = owned_path, .bytes = bytes }) catch {};
         return true;
     }
 
     /// The nearest file `suffix` ("\\name") from the document's folder up to the Files root
-    /// (owned), if there is one.
-    fn findProjectFile(self: *const DocView, suffix: []const u16) ?[:0]u16 {
+    /// (owned UTF-8), if there is one.
+    fn findProjectFile(self: *const DocView, suffix: []const u8) ?[]u8 {
         const doc_path = self.docPath();
-        var dir_end = std.mem.lastIndexOfScalar(u16, doc_path, '\\') orelse return null;
+        var dir_end = std.mem.lastIndexOfScalar(u8, doc_path, '\\') orelse return null;
         const root = self.root[0..self.root_len];
         const stop_len: usize = if (root.len > 0 and util.isUnder(doc_path[0..dir_end], root)) root.len else dir_end;
-        var cand: [util.max_path]u16 = undefined;
+        var cand: [4096]u8 = undefined;
         while (true) {
-            if (dir_end + suffix.len < cand.len) {
+            if (dir_end + suffix.len <= cand.len) {
                 @memcpy(cand[0..dir_end], doc_path[0..dir_end]);
                 @memcpy(cand[dir_end..][0..suffix.len], suffix);
-                cand[dir_end + suffix.len] = 0;
-                const z = cand[0 .. dir_end + suffix.len :0];
-                const attrs = w.GetFileAttributesW(z);
-                if (attrs != w.INVALID_FILE_ATTRIBUTES and attrs & w.FILE_ATTRIBUTE_DIRECTORY == 0) {
-                    return gpa.dupeSentinel(u16, z, 0) catch null;
+                const p = cand[0 .. dir_end + suffix.len];
+                if (util.exists(p) and !util.isFolder(p)) {
+                    return gpa.dupe(u8, p) catch null;
                 }
             }
             if (dir_end <= stop_len) break;
-            dir_end = std.mem.lastIndexOfScalar(u16, doc_path[0..dir_end], '\\') orelse break;
+            dir_end = std.mem.lastIndexOfScalar(u8, doc_path[0..dir_end], '\\') orelse break;
         }
         return null;
     }
 
-    /// The absolute path of a local link target, relative to the document.
-    pub fn resolveLocal(self: *const DocView, link: dm.Link, full: *[util.max_path]u16) ?[:0]const u16 {
+    /// The absolute UTF-8 path of a local link target, relative to the document.
+    pub fn resolveLocal(self: *const DocView, link: dm.Link, full: []u8) ?[]const u8 {
         return resolveLocalFrom(self.docPath(), link, self.find_by_name, full);
     }
 
-    /// Resolves a local link target relative to `doc_path` (with optional wiki-link lookup).
-    pub fn resolveLocalFrom(doc_path: []const u16, link: dm.Link, find_by_name: ?FindByName, full: *[util.max_path]u16) ?[:0]const u16 {
+    /// Resolves a local link target relative to `doc_path` (UTF-8, with optional wiki-link lookup).
+    pub fn resolveLocalFrom(doc_path: []const u8, link: dm.Link, find_by_name: ?FindByName, full: []u8) ?[]const u8 {
         const target = link.target;
         const rel_enc = target[0 .. std.mem.indexOfAny(u8, target, "#?") orelse target.len];
         if (rel_enc.len == 0) return null;
         var rel_buf: [2048]u8 = undefined;
         const rel = util.percentDecode(rel_enc, &rel_buf);
 
-        var joined: [util.max_path]u16 = undefined;
+        var joined: [4096]u8 = undefined;
         var n: usize = 0;
         const absolute = rel.len >= 2 and rel[1] == ':';
         if (!absolute) {
-            const slash = std.mem.lastIndexOfScalar(u16, doc_path, '\\') orelse return null;
+            const slash = std.mem.lastIndexOfScalar(u8, doc_path, '\\') orelse return null;
+            if (slash + 1 >= joined.len) return null;
             @memcpy(joined[0 .. slash + 1], doc_path[0 .. slash + 1]);
             n = slash + 1;
         }
-        var rel16: [2048]u16 = undefined;
-        const r16 = util.utf8ToUtf16z(std.mem.trimStart(u8, rel, "/"), &rel16) orelse return null;
-        if (n + r16.len + 4 >= joined.len) return null;
-        for (r16) |c| {
+        const trimmed = std.mem.trimStart(u8, rel, "/");
+        if (n + trimmed.len + 4 > joined.len) return null;
+        for (trimmed) |c| {
             joined[n] = if (c == '/') '\\' else c;
             n += 1;
         }
-        if (link.wiki and std.mem.indexOfScalar(u16, r16, '.') == null) {
-            for (L(".md")) |c| {
-                joined[n] = c;
-                n += 1;
-            }
+        if (link.wiki and std.mem.indexOfScalar(u8, trimmed, '.') == null) {
+            @memcpy(joined[n..][0..3], ".md");
+            n += 3;
         }
-        joined[n] = 0;
-        const fl = w.GetFullPathNameW(joined[0..n :0], full.len, full, null);
-        if (fl == 0 or fl >= full.len) return null;
-        full[fl] = 0;
+        const resolved = util.fullPath(joined[0..n], full) orelse return null;
         // A wiki link that isn't next to the document: a file of that name anywhere under the
         // opened folder (like Obsidian's vault).
-        if (link.wiki and !util.exists(full[0..fl :0])) if (find_by_name) |f| {
-            const name_start = (std.mem.lastIndexOfScalar(u16, full[0..fl], '\\') orelse 0) + 1;
-            var name: [512]u16 = undefined;
-            const nl = @min(fl - name_start, name.len);
-            @memcpy(name[0..nl], full[name_start..][0..nl]);
-            var found_buf: [util.max_path]u16 = undefined;
+        if (link.wiki and !util.exists(resolved)) if (find_by_name) |f| {
+            const name_start = (std.mem.lastIndexOfScalar(u8, resolved, '\\') orelse 0) + 1;
+            var name: [512]u8 = undefined;
+            const nl = @min(resolved.len - name_start, name.len);
+            @memcpy(name[0..nl], resolved[name_start..][0..nl]);
+            var found_buf: [4096]u8 = undefined;
             if (f.func(f.ctx, name[0..nl], &found_buf)) |found| {
-                @memcpy(full[0 .. found.len + 1], found[0 .. found.len + 1]);
-                return full[0..found.len :0];
+                if (found.len <= full.len) {
+                    @memcpy(full[0..found.len], found);
+                    return full[0..found.len];
+                }
             }
         };
-        return full[0..fl :0];
+        return resolved;
     }
 
-    fn resolveImage(src: []const u8, buf: *[util.max_path]u16) ?[:0]const u16 {
+    fn resolveImage(src: []const u8, buf: []u8) ?[]const u8 {
         const self = instance orelse return null;
         return self.resolveLocal(.{ .target = src }, buf);
     }
@@ -820,12 +813,12 @@ pub const DocView = struct {
                 .footnote => findFootnote(d, l.target) == null,
                 .anchor => l.target.len > 1 and d.findHeading(l.target[1..]) == null,
                 .folder => blk: {
-                    var full: [util.max_path]u16 = undefined;
+                    var full: [4096]u8 = undefined;
                     const path = self.resolveLocal(l.*, &full) orelse break :blk true;
                     break :blk !util.isFolder(path);
                 },
                 .markdown, .file => blk: {
-                    var full: [util.max_path]u16 = undefined;
+                    var full: [4096]u8 = undefined;
                     const path = self.resolveLocal(l.*, &full) orelse break :blk true;
                     break :blk !util.exists(path);
                 },
@@ -898,11 +891,10 @@ pub const DocView = struct {
                 }
             },
             .external => if (isWebScheme(link.target)) {
-                var buf: [4096]u16 = undefined;
-                if (util.utf8ToUtf16z(link.target, &buf)) |u| shellOpen(u);
+                shellOpen(link.target);
             },
             .folder => {
-                var full: [util.max_path]u16 = undefined;
+                var full: [4096]u8 = undefined;
                 const path = self.resolveLocal(link, &full) orelse return;
                 // Copy the #fragment before on_open_folder frees the document that owns it.
                 var frag_buf: [256]u8 = undefined;
@@ -911,12 +903,12 @@ pub const DocView = struct {
                 @memcpy(frag_buf[0..frag_len], raw_frag[0..frag_len]);
                 self.pushHistory();
                 self.open_folder = path;
-                defer self.open_folder = &.{};
+                defer self.open_folder = "";
                 self.on_open_folder.call(self);
                 if (self.doc != null and frag_len > 0) self.setAnchor(frag_buf[0..frag_len]);
             },
             .markdown, .file => {
-                var full: [util.max_path]u16 = undefined;
+                var full: [4096]u8 = undefined;
                 const path = self.resolveLocal(link, &full) orelse return;
                 if (link.kind == .markdown) {
                     // Copy the #fragment before loadFile frees the document that owns it.
@@ -945,30 +937,23 @@ pub const DocView = struct {
         self.base.invalidate();
     }
 
-    fn shellOpen(target: [:0]const u16) void {
-        _ = w.ShellExecuteW(null, L("open"), target, null, null, w.SW_SHOWNORMAL);
+    fn shellOpen(target: []const u8) void {
+        var wp = util.WidePath.init(gpa, target) catch return;
+        defer wp.deinit(gpa);
+        _ = w.ShellExecuteW(null, L("open"), wp.slice(), null, null, w.SW_SHOWNORMAL);
     }
 
-    fn isRisky(path: []const u16) bool {
+    fn isRisky(path: []const u8) bool {
         return extIn(path, &.{ ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr", ".lnk", ".hta", ".cpl", ".reg", ".pif", ".jar", ".appref-ms", ".url" });
     }
 
-    pub fn extIn(path: []const u16, comptime list: []const []const u8) bool {
-        @setEvalBranchQuota(20000);
-        const dot = std.mem.lastIndexOfScalar(u16, path, '.') orelse return false;
-        const slash = std.mem.lastIndexOfScalar(u16, path, '\\') orelse 0;
+    pub fn extIn(path: []const u8, comptime list: []const []const u8) bool {
+        const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return false;
+        const slash = std.mem.lastIndexOfScalar(u8, path, '\\') orelse 0;
         if (dot < slash) return false;
         const ext = path[dot..];
         inline for (list) |e| {
-            const want = comptime L(e);
-            if (ext.len == want.len) {
-                var eq = true;
-                for (ext, want) |a, b| {
-                    const la = if (a >= 'A' and a <= 'Z') a + 32 else a;
-                    if (la != b) eq = false;
-                }
-                if (eq) return true;
-            }
+            if (std.ascii.eqlIgnoreCase(ext, e)) return true;
         }
         return false;
     }
@@ -1590,7 +1575,7 @@ pub const DocView = struct {
     /// Remembers where the view is, before a jump.
     pub fn pushHistory(self: *DocView) void {
         if (self.path_len == 0) return;
-        const p = gpa.dupe(u16, self.docPath()) catch return;
+        const p = gpa.dupe(u8, self.docPath()) catch return;
         self.back.append(gpa, .{ .path = p, .scroll = self.scroll, .place = self.currentPlace() }) catch return gpa.free(p);
         for (self.forward.items) |e| gpa.free(e.path);
         self.forward.clearRetainingCapacity();
@@ -1611,12 +1596,12 @@ pub const DocView = struct {
         const e = from.pop() orelse return;
         defer gpa.free(e.path);
         if (self.path_len > 0) {
-            if (gpa.dupe(u16, self.docPath())) |p| {
+            if (gpa.dupe(u8, self.docPath())) |p| {
                 to.append(gpa, .{ .path = p, .scroll = self.scroll, .place = self.currentPlace() }) catch gpa.free(p);
             } else |_| {}
         }
         self.anchor_len = 0;
-        if (std.mem.eql(u16, e.path, self.docPath())) {
+        if (util.eqlPath(e.path, self.docPath())) {
             if (self.laidOut()) {
                 self.scroll = if (e.place) |pl|
                     (if (pl.block < self.v.items.len) self.v.items[pl.block].y - pl.off else e.scroll)
@@ -1887,7 +1872,7 @@ pub const DocView = struct {
         if (blk.marker != .task) return;
         if (self.file_utf16) return self.setPersistWarning("Cannot toggle checkbox in a UTF-16 file; re-save as UTF-8.");
         const task = blk.marker.task;
-        const outcome = tasks.patchCheckboxByte(self.path[0..self.path_len :0], self.file_size, self.file_time, task.mark_offset, task.checked, null);
+        const outcome = tasks.patchCheckboxByte(self.docPath(), self.file_size, self.file_time, task.mark_offset, task.checked, null);
         if (self.finishCheckboxPatch(block_idx, !task.checked, outcome)) |ok_res| {
             self.undo.record(.{
                 .block = block_idx,
@@ -1919,7 +1904,7 @@ pub const DocView = struct {
         }
         const expect_checked = (if (redo) act.old_byte else act.new_byte) != ' ';
         const target_byte = if (redo) act.new_byte else act.old_byte;
-        const outcome = tasks.patchCheckboxByte(self.path[0..self.path_len :0], self.file_size, self.file_time, act.mark_offset, expect_checked, target_byte);
+        const outcome = tasks.patchCheckboxByte(self.docPath(), self.file_size, self.file_time, act.mark_offset, expect_checked, target_byte);
         if (self.finishCheckboxPatch(act.block, target_byte != ' ', outcome) != null) {
             if (redo) self.undo.pushUndo(act) else self.undo.pushRedo(act);
         } else if (outcome != .changed_on_disk) {

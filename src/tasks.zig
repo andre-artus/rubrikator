@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const w = @import("win32.zig");
+const util = @import("util.zig");
 
 pub const VerifyResult = union(enum) {
     ok: struct { old_byte: u8, new_byte: u8 },
@@ -38,9 +39,11 @@ pub const FileStats = struct {
     readonly: bool,
 };
 
-pub fn readFileStats(path: [:0]const u16) ?FileStats {
+pub fn readFileStats(path: []const u8) ?FileStats {
+    var wp = util.WidePath.init(std.heap.smp_allocator, path) catch return null;
+    defer wp.deinit(std.heap.smp_allocator);
     var data: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
-    if (w.GetFileAttributesExW(path, 0, &data) == 0) return null;
+    if (w.GetFileAttributesExW(wp.slice(), 0, &data) == 0) return null;
     return .{
         .mtime = w.filetimeTicks(data.ftLastWriteTime),
         .size = (@as(u64, data.nFileSizeHigh) << 32) | data.nFileSizeLow,
@@ -103,18 +106,21 @@ fn verifyReadOnlyWindow(path: [:0]const u16, expected_size: u64, expected_mtime:
     return .read_only;
 }
 
-/// Safely patches the single byte at `mark_offset` in `path` after checking size, mtime,
-/// and the surrounding `[` ... `]` 3-byte window on disk.
+/// Safely patches the single byte at `mark_offset` in `path` (UTF-8) after checking size,
+/// mtime, and the surrounding `[` ... `]` 3-byte window on disk.
 pub fn patchCheckboxByte(
-    path: [:0]const u16,
+    path: []const u8,
     expected_size: u64,
     expected_mtime: u64,
     mark_offset: u32,
     expect_checked: bool,
     force_byte: ?u8,
 ) PatchOutcome {
+    var wp = util.WidePath.init(std.heap.smp_allocator, path) catch return .io_error;
+    defer wp.deinit(std.heap.smp_allocator);
+    const wpath = wp.slice();
     var attrs: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
-    if (w.GetFileAttributesExW(path, 0, &attrs) == 0) return mapLastError();
+    if (w.GetFileAttributesExW(wpath, 0, &attrs) == 0) return mapLastError();
 
     const cur_size = (@as(u64, attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
     const cur_mtime = w.filetimeTicks(attrs.ftLastWriteTime);
@@ -122,11 +128,11 @@ pub fn patchCheckboxByte(
     if (mark_offset == 0 or @as(u64, mark_offset) + 2 > cur_size) return .changed_on_disk;
 
     if ((attrs.dwFileAttributes & w.FILE_ATTRIBUTE_READONLY) != 0) {
-        return verifyReadOnlyWindow(path, expected_size, expected_mtime, mark_offset, expect_checked, force_byte);
+        return verifyReadOnlyWindow(wpath, expected_size, expected_mtime, mark_offset, expect_checked, force_byte);
     }
 
     const h = w.CreateFileW(
-        path,
+        wpath,
         w.GENERIC_READ | w.GENERIC_WRITE,
         w.FILE_SHARE_READ,
         null,
@@ -335,37 +341,40 @@ test "patchCheckboxByte patches disk file, detects external changes, and refuses
         _ = w.DeleteFileW(pathz);
     }
 
+    const path_u8 = try util.wideToUtf8Alloc(std.testing.allocator, pathz);
+    defer std.testing.allocator.free(path_u8);
+
     const initial = "\xEF\xBB\xBF- [ ] First\r\n- [X] Second\r\n";
     try writeTestFile(pathz, initial);
     const off1: u32 = @intCast(std.mem.indexOf(u8, initial, "[ ]").? + 1);
     const off2: u32 = @intCast(std.mem.indexOf(u8, initial, "[X]").? + 1);
 
-    const st0 = readFileStats(pathz).?;
+    const st0 = readFileStats(path_u8).?;
     try std.testing.expectEqual(@as(u64, initial.len), st0.size);
 
     // 1. Single-byte patch on disk preserves BOM and CRLF.
-    const o1 = patchCheckboxByte(pathz, st0.size, st0.mtime, off1, false, null);
+    const o1 = patchCheckboxByte(path_u8, st0.size, st0.mtime, off1, false, null);
     try std.testing.expect(o1 == .ok);
     try std.testing.expectEqual(@as(u8, ' '), o1.ok.old_byte);
     try std.testing.expectEqual(@as(u8, 'x'), o1.ok.new_byte);
     var rbuf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("\xEF\xBB\xBF- [x] First\r\n- [X] Second\r\n", try readTestFile(pathz, &rbuf));
-    try std.testing.expectEqual(o1.ok.new_mtime, readFileStats(pathz).?.mtime);
+    try std.testing.expectEqual(o1.ok.new_mtime, readFileStats(path_u8).?.mtime);
 
     // 2. Patch using stale mtime or wrong expected state is rejected cleanly.
-    const stale = patchCheckboxByte(pathz, st0.size, st0.mtime ^ 1, off2, true, null);
+    const stale = patchCheckboxByte(path_u8, st0.size, st0.mtime ^ 1, off2, true, null);
     try std.testing.expect(stale == .changed_on_disk);
     try std.testing.expectEqualStrings("\xEF\xBB\xBF- [x] First\r\n- [X] Second\r\n", try readTestFile(pathz, &rbuf));
 
     // 3. Read-only file refuses write without modifying file.
     try std.testing.expect(w.SetFileAttributesW(pathz, w.FILE_ATTRIBUTE_READONLY) != 0);
-    const ro = patchCheckboxByte(pathz, st0.size, o1.ok.new_mtime, off2, true, null);
+    const ro = patchCheckboxByte(path_u8, st0.size, o1.ok.new_mtime, off2, true, null);
     try std.testing.expect(ro == .read_only);
     try std.testing.expectEqualStrings("\xEF\xBB\xBF- [x] First\r\n- [X] Second\r\n", try readTestFile(pathz, &rbuf));
 
     // 4. External content modification is caught even if size happens to match.
     try std.testing.expect(w.SetFileAttributesW(pathz, w.FILE_ATTRIBUTE_NORMAL) != 0);
     try writeTestFile(pathz, "\xEF\xBB\xBF- [ ] First\r\n- [ ] Second\r\n");
-    const ext = patchCheckboxByte(pathz, st0.size, o1.ok.new_mtime, off2, true, null);
+    const ext = patchCheckboxByte(path_u8, st0.size, o1.ok.new_mtime, off2, true, null);
     try std.testing.expect(ext == .changed_on_disk);
 }

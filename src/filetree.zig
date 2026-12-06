@@ -312,7 +312,7 @@ pub const FileTree = struct {
     }
 
     fn knownEmpty(self: *const FileTree, path: []const u8) bool {
-        for (self.no_markdown.items) |p| if (util.eqlPathUtf8(p, path)) return true;
+        for (self.no_markdown.items) |p| if (util.eqlPath(p, path)) return true;
         return false;
     }
 
@@ -349,7 +349,7 @@ pub const FileTree = struct {
             var next: ?*lt.TreeNode = null;
             for (self.tree.childrenOf(parent)) |n| {
                 const it = itemOf(n);
-                if (util.eqlPathUtf8(it.path, path)) return n;
+                if (util.eqlPath(it.path, path)) return n;
                 if (it.dir and files.isUnder(path, it.path)) {
                     next = n;
                     break;
@@ -370,7 +370,7 @@ pub const FileTree = struct {
         if (r.has_markdown) {
             if (r.tag != 0) return;
             // A hidden folder has Markdown now.
-            for (self.no_markdown.items, 0..) |p, i| if (util.eqlPathUtf8(p, r.path)) {
+            for (self.no_markdown.items, 0..) |p, i| if (util.eqlPath(p, r.path)) {
                 self.gpa.free(self.no_markdown.swapRemove(i));
                 break;
             };
@@ -405,7 +405,7 @@ pub const FileTree = struct {
             var next: ?*lt.TreeNode = null;
             for (self.tree.childrenOf(parent)) |n| {
                 const it = itemOf(n);
-                if (util.eqlPathUtf8(it.path, cur)) {
+                if (util.eqlPath(it.path, cur)) {
                     self.tree.select(n);
                     return;
                 }
@@ -493,7 +493,7 @@ pub const FileTree = struct {
         for (self.tree.childrenOf(parent)) |n| {
             const it = itemOf(n);
             if (!it.dir) continue;
-            for (self.saved_open.items) |p| if (util.eqlPathUtf8(p, it.path)) {
+            for (self.saved_open.items) |p| if (util.eqlPath(p, it.path)) {
                 self.tree.setExpanded(n, true);
                 self.restoreOpen(n);
                 break;
@@ -578,7 +578,7 @@ pub const FileTree = struct {
             // The folder node, if it is already there.
             const folder_path = e.path[0 .. base + i];
             var found: ?*lt.TreeNode = null;
-            for (self.tree.childrenOf(parent)) |n| if (itemOf(n).dir and util.eqlPathUtf8(itemOf(n).path, folder_path)) {
+            for (self.tree.childrenOf(parent)) |n| if (itemOf(n).dir and util.eqlPath(itemOf(n).path, folder_path)) {
                 found = n;
                 break;
             };
