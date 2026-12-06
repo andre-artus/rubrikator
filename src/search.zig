@@ -345,6 +345,7 @@ pub const Worker = struct {
     };
 
     generation: std.atomic.Value(u64) = .init(0),
+    quit: std.atomic.Value(bool) = .init(false),
     lock: w.SRWLOCK = .{},
     pending: ?*Job = null,
     event: ?w.HANDLE = null,
@@ -353,9 +354,35 @@ pub const Worker = struct {
 
     pub fn ensureStarted(self: *Worker, notify: Notify) void {
         if (self.thread != null) return;
+        self.quit.store(false, .release);
         self.notify = notify;
-        self.event = w.CreateEventW(null, w.FALSE, w.FALSE, null) orelse return;
-        self.thread = w.CreateThread(null, 0, workerMain, self, 0, null);
+        const ev = w.CreateEventW(null, w.FALSE, w.FALSE, null) orelse return;
+        self.event = ev;
+        const th = w.CreateThread(null, 0, workerMain, self, 0, null) orelse {
+            self.event = null;
+            _ = w.CloseHandle(ev);
+            return;
+        };
+        self.thread = th;
+    }
+
+    /// Stops and joins the worker thread, closes its handles, and frees any pending job.
+    pub fn stop(self: *Worker) void {
+        self.quit.store(true, .seq_cst);
+        _ = self.cancel();
+        if (self.event) |ev| _ = w.SetEvent(ev);
+        if (self.thread) |th| {
+            _ = w.WaitForSingleObject(th, w.INFINITE);
+            _ = w.CloseHandle(th);
+            self.thread = null;
+        }
+        if (self.event) |ev| {
+            _ = w.CloseHandle(ev);
+            self.event = null;
+        }
+        _ = self.cancel();
+        self.notify = null;
+        self.quit.store(false, .release);
     }
 
     pub fn cancel(self: *Worker) u64 {
@@ -384,28 +411,38 @@ pub const Worker = struct {
         };
         var n: usize = 0;
         for (targets) |t| {
-            const p = gpa.dupeSentinel(u16, t.path, 0) catch break;
+            const p = gpa.dupeSentinel(u16, t.path, 0) catch {
+                for (files[0..n]) |f| {
+                    gpa.free(f.path);
+                    gpa.free(f.rel);
+                }
+                gpa.free(files);
+                gpa.free(q8);
+                return gen;
+            };
             const r = gpa.dupe(u16, t.rel) catch {
                 gpa.free(p);
-                break;
+                for (files[0..n]) |f| {
+                    gpa.free(f.path);
+                    gpa.free(f.rel);
+                }
+                gpa.free(files);
+                gpa.free(q8);
+                return gen;
             };
             files[n] = .{ .path = p, .rel = r };
             n += 1;
         }
-        const used_files = if (n == files.len) files else blk: {
-            const shrunk = gpa.realloc(files, n) catch files[0..n];
-            break :blk shrunk;
-        };
         const job = gpa.create(Job) catch {
-            for (used_files) |f| {
+            for (files) |f| {
                 gpa.free(f.path);
                 gpa.free(f.rel);
             }
-            if (files.len > 0) gpa.free(used_files);
+            gpa.free(files);
             gpa.free(q8);
             return gen;
         };
-        job.* = .{ .gen = gen, .query_u8 = q8, .files = used_files };
+        job.* = .{ .gen = gen, .query_u8 = q8, .files = files };
 
         w.AcquireSRWLockExclusive(&self.lock);
         const prev = self.pending;
@@ -426,13 +463,16 @@ pub const Worker = struct {
 
     fn workerMain(ctx: ?*anyopaque) callconv(.winapi) u32 {
         const self: *Worker = @ptrCast(@alignCast(ctx orelse return 0));
-        while (true) {
+        while (!self.quit.load(.acquire)) {
             _ = w.WaitForSingleObject(self.event.?, w.INFINITE);
+            if (self.quit.load(.acquire)) break;
             while (self.takePending()) |job| {
+                defer job.deinit();
+                if (self.quit.load(.acquire)) break;
                 self.runJob(job);
-                job.deinit();
             }
         }
+        return 0;
     }
 
     fn runJob(self: *Worker, job: *const Job) void {
@@ -545,7 +585,16 @@ fn readBoundedFile(path: [:0]const u16, max_bytes: usize) ?[]u8 {
         return null;
     }
     if (got == buf.len) return buf;
-    return gpa.realloc(buf, got) catch buf[0..got];
+    if (got == 0) {
+        gpa.free(buf);
+        return null;
+    }
+    const exact = gpa.dupe(u8, buf[0..got]) catch {
+        gpa.free(buf);
+        return null;
+    };
+    gpa.free(buf);
+    return exact;
 }
 
 fn utf16ToUtf8Alloc(alloc: std.mem.Allocator, src: []const u16) ![]u8 {

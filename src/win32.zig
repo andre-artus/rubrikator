@@ -179,6 +179,7 @@ pub extern "kernel32" fn CloseHandle(HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 pub extern "kernel32" fn GetStdHandle(u32) callconv(.winapi) ?HANDLE;
 pub extern "kernel32" fn WriteFile(HANDLE, [*]const u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "kernel32" fn FlushFileBuffers(HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn AttachConsole(u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn WriteConsoleW(HANDLE, [*]const u16, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
 pub const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
@@ -281,6 +282,7 @@ pub extern "dwmapi" fn DwmSetWindowAttribute(HWND, u32, *const anyopaque, u32) c
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
 
 pub extern "ole32" fn CoInitializeEx(?*anyopaque, u32) callconv(.winapi) HRESULT;
+pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
 pub const COINIT_MULTITHREADED = 0x0;
 pub const COINIT_APARTMENTTHREADED = 0x2;
 pub const COINIT_DISABLE_OLE1DDE = 0x4;

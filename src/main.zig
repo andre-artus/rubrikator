@@ -183,9 +183,13 @@ pub const App = struct {
         }
         self.root_watch.stop();
         self.doc_watch.stop();
+        self.index.deinit();
         if (self.recent) |r| r.destroy();
         for ([_]?*lt.ContextMenu{ self.files_menu, self.contents_menu, self.doc_menu }) |m| if (m) |cm| cm.destroy();
         self.expanded.deinit();
+        // Drain any orphaned cleanup tasks (DirWatch, mdscan.Scanner, image/search batches)
+        // before Platform.deinit() drops its queue.
+        self.platform.runPostedTasks();
     }
 
     // ------------------------------------------------------------ building

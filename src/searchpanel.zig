@@ -66,9 +66,8 @@ pub const SearchPanel = struct {
         return self;
     }
 
-    /// The worker thread keeps running until the process ends (as in mdview).
     pub fn destroy(self: *SearchPanel) void {
-        _ = self.worker.cancel();
+        self.worker.stop();
         if (self.batch) |b| b.free();
         if (instance == self) instance = null;
         self.gpa.destroy(self);

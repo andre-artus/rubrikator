@@ -141,11 +141,11 @@ pub const Scanner = struct {
             return;
         }
         w.AcquireSRWLockExclusive(&s.lock);
+        s.drain_posted = false;
         const batch = s.results.toOwnedSlice(s.gpa) catch {
             w.ReleaseSRWLockExclusive(&s.lock);
             return;
         };
-        s.drain_posted = false;
         w.ReleaseSRWLockExclusive(&s.lock);
         defer {
             for (batch) |r| s.gpa.free(r.path);

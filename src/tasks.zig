@@ -128,7 +128,7 @@ pub fn patchCheckboxByte(
     const h = w.CreateFileW(
         path,
         w.GENERIC_READ | w.GENERIC_WRITE,
-        w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE,
+        w.FILE_SHARE_READ,
         null,
         w.OPEN_EXISTING,
         0,
@@ -164,11 +164,20 @@ pub fn patchCheckboxByte(
     const out = [1]u8{v.new_byte};
     var written: u32 = 0;
     if (w.WriteFile(h, &out, 1, &written, null) == 0 or written != 1) return mapLastError();
+    _ = w.FlushFileBuffers(h);
+
+    var new_ft: w.FILETIME = undefined;
+    const have_ft = w.GetFileTime(h, null, null, &new_ft) != 0;
 
     _ = w.CloseHandle(h);
     closed = true;
 
-    const new_mtime = if (readFileStats(path)) |st| st.mtime else expected_mtime;
+    const new_mtime = if (have_ft)
+        w.filetimeTicks(new_ft)
+    else if (readFileStats(path)) |st|
+        st.mtime
+    else
+        expected_mtime;
     return .{ .ok = .{ .old_byte = v.old_byte, .new_byte = v.new_byte, .new_mtime = new_mtime } };
 }
 

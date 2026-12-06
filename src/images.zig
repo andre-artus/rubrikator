@@ -233,6 +233,10 @@ pub const Store = struct {
     rec_dc: ?*qwin.d2d.DeviceContext = null,
 
     pub fn deinit(s: *Store) void {
+        if (s.started) {
+            worker.stop();
+            s.started = false;
+        }
         s.endPaint();
         s.releaseRecDc();
         for (s.entries.items) |*e| e.deinit();
@@ -1028,14 +1032,46 @@ const worker = struct {
     var jobs: std.ArrayList(Job) = .empty; // guarded by `lock`
     var event: ?w.HANDLE = null;
     var thread: ?w.HANDLE = null;
-    var target: ?Notify = null;
+    var target: ?Notify = null; // guarded by `lock`
+    var quit: std.atomic.Value(bool) = .init(false);
 
     fn start(notify: Notify) void {
-        if (thread != null) return;
+        w.AcquireSRWLockExclusive(&lock);
         target = notify;
-        event = w.CreateEventW(null, w.FALSE, w.FALSE, null) orelse return;
-        thread = w.CreateThread(null, 0, run, null, 0, null);
-        _ = w.SetEvent(event.?); // jobs may have been queued before the window existed
+        w.ReleaseSRWLockExclusive(&lock);
+        if (thread != null) return;
+        quit.store(false, .release);
+        const ev = w.CreateEventW(null, w.FALSE, w.FALSE, null) orelse return;
+        event = ev;
+        const th = w.CreateThread(null, 0, run, null, 0, null) orelse {
+            event = null;
+            _ = w.CloseHandle(ev);
+            return;
+        };
+        thread = th;
+        _ = w.SetEvent(ev); // jobs may have been queued before the window existed
+    }
+
+    fn stop() void {
+        quit.store(true, .seq_cst);
+        cancelAll();
+        if (event) |e| _ = w.SetEvent(e);
+        if (thread) |th| {
+            _ = w.WaitForSingleObject(th, w.INFINITE);
+            _ = w.CloseHandle(th);
+            thread = null;
+        }
+        if (event) |e| {
+            _ = w.CloseHandle(e);
+            event = null;
+        }
+        cancelAll();
+        w.AcquireSRWLockExclusive(&lock);
+        jobs.deinit(gpa);
+        jobs = .empty;
+        target = null;
+        w.ReleaseSRWLockExclusive(&lock);
+        quit.store(false, .release);
     }
 
     fn push(
@@ -1093,13 +1129,18 @@ const worker = struct {
     }
 
     fn run(_: ?*anyopaque) callconv(.winapi) u32 {
-        _ = w.CoInitializeEx(null, w.COINIT_MULTITHREADED);
+        const com = w.CoInitializeEx(null, w.COINIT_MULTITHREADED) >= 0;
+        defer if (com) w.CoUninitialize();
         const f = wic.createFactory();
+        defer if (f) |fac| d2d.release(fac);
         var sv: SvgWorker = .{};
-        while (true) {
+        defer sv.deinit();
+        while (!quit.load(.acquire)) {
             _ = w.WaitForSingleObject(event.?, w.INFINITE);
+            if (quit.load(.acquire)) break;
             while (pop()) |job| {
                 defer job.deinit();
+                if (quit.load(.acquire)) break;
                 const r = gpa.create(Result) catch continue;
                 if (job.svg) {
                     const res = buildSvg(&sv, job.path, job.svg_doc, job.dark, job.fg, job.vars);
@@ -1116,12 +1157,16 @@ const worker = struct {
                         .pixels = if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null,
                     };
                 }
-                if (!target.?.func(target.?.ctx, r)) {
+                w.AcquireSRWLockExclusive(&lock);
+                const notify = target;
+                w.ReleaseSRWLockExclusive(&lock);
+                if (quit.load(.acquire) or notify == null or !notify.?.func(notify.?.ctx, r)) {
                     r.deinit();
                     gpa.destroy(r);
                 }
             }
         }
+        return 0;
     }
 };
 
