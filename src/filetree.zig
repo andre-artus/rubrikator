@@ -154,8 +154,22 @@ pub const FileTree = struct {
         if (!self.hasFolder() or self.filtering) return;
         self.clearSaved();
         self.saveOpen(null);
-        const paths: []const []const u16 = @ptrCast(self.saved_open.items);
-        m.remember(self.folder(), paths);
+        const root_u8 = util.wideToUtf8Alloc(self.gpa, self.folder()) catch {
+            self.clearSaved();
+            return;
+        };
+        defer self.gpa.free(root_u8);
+        var u8_paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (u8_paths.items) |p| self.gpa.free(p);
+            u8_paths.deinit(self.gpa);
+        }
+        for (self.saved_open.items) |p16| {
+            const p8 = util.wideToUtf8Alloc(self.gpa, p16) catch continue;
+            u8_paths.append(self.gpa, p8) catch self.gpa.free(p8);
+        }
+        const paths: []const []const u8 = @ptrCast(u8_paths.items);
+        m.remember(root_u8, paths);
         self.clearSaved();
     }
 
@@ -163,10 +177,15 @@ pub const FileTree = struct {
     fn restoreExpanded(self: *FileTree) void {
         const m = self.memory orelse return;
         if (self.filtering) return;
-        const r = m.lookup(self.folder()) orelse return;
+        const root_u8 = util.wideToUtf8Alloc(self.gpa, self.folder()) catch return;
+        defer self.gpa.free(root_u8);
+        const r = m.lookup(root_u8) orelse return;
         self.clearSaved();
         const root = self.folder();
-        for (r.rels.items) |rel| {
+        for (r.rels.items) |rel_u8| {
+            var rel_wp = util.WidePath.init(self.gpa, rel_u8) catch continue;
+            defer rel_wp.deinit(self.gpa);
+            const rel = rel_wp.slice();
             const sep: usize = if (root[root.len - 1] == '\\') 0 else 1;
             const full = self.gpa.allocSentinel(u16, root.len + sep + rel.len, 0) catch break;
             @memcpy(full[0..root.len], root);

@@ -14,8 +14,8 @@ pub const Settings = struct {
     sidebar: bool = true,
     /// The sidebar tab: 0 Contents, 1 Files, 2 Search.
     tab: u32 = 0,
-    /// The folder at the top of the Files tree when rubrikator closed (empty: none).
-    folder: [util.max_path]u16 = undefined,
+    /// The folder at the top of the Files tree when rubrikator closed (empty: none), UTF-8.
+    folder: [4096]u8 = undefined,
     folder_len: usize = 0,
     /// The sidebar's width in DIPs.
     sidebar_width: u32 = 260,
@@ -68,12 +68,12 @@ pub const Settings = struct {
         }
     }
 
-    pub fn lastFolder(s: *const Settings) []const u16 {
+    pub fn lastFolder(s: *const Settings) []const u8 {
         return s.folder[0..s.folder_len];
     }
 
-    pub fn setFolder(s: *Settings, dir: []const u16) void {
-        s.folder_len = if (dir.len < s.folder.len) dir.len else 0;
+    pub fn setFolder(s: *Settings, dir: []const u8) void {
+        s.folder_len = if (dir.len <= s.folder.len) dir.len else 0;
         @memcpy(s.folder[0..s.folder_len], dir[0..s.folder_len]);
     }
 };
@@ -90,22 +90,31 @@ pub fn setDword(name: w.WSTR, v: u32) void {
     _ = w.RegSetKeyValueW(w.HKEY_CURRENT_USER, key, name, w.REG_DWORD, &v, @sizeOf(u32));
 }
 
-/// Reads a string value into `buf` (no NUL); returns its length, 0 when missing.
-pub fn getString(name: w.WSTR, buf: []u16) usize {
-    var len: u32 = @intCast(buf.len * 2);
-    if (w.RegGetValueW(w.HKEY_CURRENT_USER, key, name, w.RRF_RT_REG_SZ, null, buf.ptr, &len) != 0) return 0;
-    return std.mem.indexOfScalar(u16, buf[0 .. len / 2], 0) orelse len / 2;
+/// Reads a REG_SZ UTF-16 value and converts to UTF-8 in `buf`; returns its byte length, 0 when missing.
+pub fn getString(name: w.WSTR, buf: []u8) usize {
+    var size: u32 = 0;
+    if (w.RegGetValueW(w.HKEY_CURRENT_USER, key, name, w.RRF_RT_REG_SZ, null, null, &size) != 0 or size < 2) return 0;
+    const units = size / 2;
+    const wide = std.heap.smp_allocator.alloc(u16, units) catch return 0;
+    defer std.heap.smp_allocator.free(wide);
+    var got: u32 = size;
+    if (w.RegGetValueW(w.HKEY_CURRENT_USER, key, name, w.RRF_RT_REG_SZ, null, wide.ptr, &got) != 0) return 0;
+    const trimmed = std.mem.sliceTo(wide[0..@min(units, got / 2)], 0);
+    const utf8 = util.wideToUtf8Alloc(std.heap.smp_allocator, trimmed) catch return 0;
+    defer std.heap.smp_allocator.free(utf8);
+    if (utf8.len > buf.len) return 0;
+    @memcpy(buf[0..utf8.len], utf8);
+    return utf8.len;
 }
 
-/// Writes a string value (removes it when empty).
-pub fn setString(name: w.WSTR, v: []const u16) void {
+/// Writes a UTF-8 string value as REG_SZ UTF-16 (removes it when empty).
+pub fn setString(name: w.WSTR, v: []const u8) void {
     if (v.len == 0) {
         _ = w.RegDeleteKeyValueW(w.HKEY_CURRENT_USER, key, name);
         return;
     }
-    var buf: [util.max_path + 1]u16 = undefined;
-    if (v.len >= buf.len) return;
-    @memcpy(buf[0..v.len], v);
-    buf[v.len] = 0;
-    _ = w.RegSetKeyValueW(w.HKEY_CURRENT_USER, key, name, w.REG_SZ, &buf, @intCast((v.len + 1) * 2));
+    var wp = util.WidePath.init(std.heap.smp_allocator, v) catch return;
+    defer wp.deinit(std.heap.smp_allocator);
+    const z = wp.slice();
+    _ = w.RegSetKeyValueW(w.HKEY_CURRENT_USER, key, name, w.REG_SZ, z.ptr, @intCast((z.len + 1) * 2));
 }

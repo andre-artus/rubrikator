@@ -5,7 +5,6 @@
 const std = @import("std");
 const lt = @import("lattice");
 const w = @import("win32.zig");
-const util = @import("util.zig");
 const mru = @import("mru.zig");
 
 const settings_key = @import("settings.zig").key;
@@ -25,10 +24,10 @@ pub const Recent = struct {
     list: *lt.ListBox = undefined,
     /// The welcome list's rows (folders, then files), UTF-8.
     rows: std.ArrayList([]u8) = .empty,
-    /// What `on_open` is asked to open.
+    /// What `on_open` is asked to open (UTF-8).
     chosen_kind: mru.ItemKind = .folder,
-    chosen: [:0]const u16 = w.L(""),
-    chosen_buf: [util.max_path]u16 = undefined,
+    chosen: []const u8 = "",
+    chosen_buf: [4096]u8 = undefined,
     on_open: lt.Callback(*Recent) = .none,
 
     pub fn create(gpa: std.mem.Allocator, hint: []const u8) !*Recent {
@@ -72,7 +71,7 @@ pub const Recent = struct {
     }
 
     /// Puts a folder or a file at the top of its list and saves the list.
-    pub fn record(self: *Recent, kind: mru.ItemKind, path: []const u16) void {
+    pub fn record(self: *Recent, kind: mru.ItemKind, path: []const u8) void {
         const list, const value = self.pick(kind);
         if (!list.record(self.gpa, path)) return;
         mru.saveRegistry(self.gpa, settings_key, value, list);
@@ -165,17 +164,13 @@ pub const Recent = struct {
     }
 
     /// "name — parent" in UTF-8; for a menu, "&" doubled so it isn't an access key.
-    fn label(self: *Recent, path: []const u16, menu: bool) ![]u8 {
+    fn label(self: *Recent, path: []const u8, menu: bool) ![]u8 {
         const parts = mru.splitDisplay(path);
-        var pbuf: [80]u16 = undefined;
-        const parent = mru.truncateParent(parts.parent, 60, &pbuf);
-        var nb: [600]u8 = undefined;
-        var pb: [400]u8 = undefined;
-        const name = util.utf16ToUtf8Buf(parts.name, &nb);
-        const par = util.utf16ToUtf8Buf(parent, &pb);
+        var pbuf: [256]u8 = undefined;
+        const par = mru.truncateParent(parts.parent, 60, &pbuf);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
-        try appendText(self.gpa, &out, name, menu);
+        try appendText(self.gpa, &out, parts.name, menu);
         if (par.len > 0) {
             try out.appendSlice(self.gpa, "  \u{2014}  ");
             try appendText(self.gpa, &out, par, menu);
@@ -201,10 +196,9 @@ pub const Recent = struct {
         const list, _ = self.pick(kind);
         if (i >= list.items.items.len) return;
         const p = list.items.items[i].path;
-        if (p.len >= self.chosen_buf.len) return;
+        if (p.len > self.chosen_buf.len) return;
         @memcpy(self.chosen_buf[0..p.len], p);
-        self.chosen_buf[p.len] = 0;
-        self.chosen = self.chosen_buf[0..p.len :0];
+        self.chosen = self.chosen_buf[0..p.len];
         self.chosen_kind = kind;
         self.on_open.call(self);
     }
@@ -236,11 +230,10 @@ pub const Recent = struct {
 
 test "recent labels double ampersands for menus" {
     var r: Recent = .{ .gpa = std.testing.allocator };
-    const L = std.unicode.utf8ToUtf16LeStringLiteral;
-    const m = try r.label(L("C:\\Notes & Co\\a&b.md"), true);
+    const m = try r.label("C:\\Notes & Co\\a&b.md", true);
     defer std.testing.allocator.free(m);
     try std.testing.expectEqualStrings("a&&b.md  \u{2014}  C:\\Notes && Co", m);
-    const plain = try r.label(L("C:\\Notes & Co\\a&b.md"), false);
+    const plain = try r.label("C:\\Notes & Co\\a&b.md", false);
     defer std.testing.allocator.free(plain);
     try std.testing.expectEqualStrings("a&b.md  \u{2014}  C:\\Notes & Co", plain);
 }

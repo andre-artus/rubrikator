@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const w = @import("win32.zig");
-const L = w.L;
+const util = @import("util.zig");
 
 pub const max_entries: usize = 12;
 
@@ -20,11 +20,12 @@ pub const ItemRef = struct {
 };
 
 pub const Entry = struct {
-    path: [:0]u16,
+    /// UTF-8 path (converted to UTF-16 only at registry / Win32 FFI boundaries).
+    path: []u8,
     exists: bool = true,
 };
 
-/// Case-insensitive, slash-normalized path list capped at `max_entries` (most recent first).
+/// Case-insensitive, slash-normalized UTF-8 path list capped at `max_entries` (most recent first).
 pub const List = struct {
     items: std.ArrayList(Entry) = .empty,
 
@@ -45,7 +46,7 @@ pub const List = struct {
     }
 
     /// Inserts or moves `raw_path` to the front. Returns true if the stored list changed.
-    pub fn record(self: *List, alloc: std.mem.Allocator, raw_path: []const u16) bool {
+    pub fn record(self: *List, alloc: std.mem.Allocator, raw_path: []const u8) bool {
         const p = trimSlash(raw_path);
         if (p.len == 0) return false;
 
@@ -59,11 +60,11 @@ pub const List = struct {
 
         if (existing_idx) |idx| {
             if (idx == 0) {
-                const same_case = std.mem.eql(u16, self.items.items[0].path, p);
+                const same_case = std.mem.eql(u8, self.items.items[0].path, p);
                 const was_exists = self.items.items[0].exists;
                 self.items.items[0].exists = true;
                 if (!same_case) {
-                    const dup = alloc.dupeSentinel(u16, p, 0) catch return !was_exists;
+                    const dup = alloc.dupe(u8, p) catch return !was_exists;
                     alloc.free(self.items.items[0].path);
                     self.items.items[0].path = dup;
                     return true;
@@ -71,7 +72,7 @@ pub const List = struct {
                 return !was_exists;
             }
             const old = self.items.orderedRemove(idx);
-            const dup = alloc.dupeSentinel(u16, p, 0) catch old.path;
+            const dup = alloc.dupe(u8, p) catch old.path;
             if (dup.ptr != old.path.ptr) alloc.free(old.path);
             self.items.insert(alloc, 0, .{ .path = dup, .exists = true }) catch {
                 alloc.free(dup);
@@ -80,7 +81,7 @@ pub const List = struct {
             return true;
         }
 
-        const dup = alloc.dupeSentinel(u16, p, 0) catch return false;
+        const dup = alloc.dupe(u8, p) catch return false;
         self.items.insert(alloc, 0, .{ .path = dup, .exists = true }) catch {
             alloc.free(dup);
             return false;
@@ -92,14 +93,14 @@ pub const List = struct {
         return true;
     }
 
-    /// Encodes as newline-delimited UTF-16LE string for REG_SZ persistence.
-    pub fn encode(self: *const List, alloc: std.mem.Allocator) ![:0]u16 {
+    /// Encodes as newline-delimited UTF-8 string.
+    pub fn encode(self: *const List, alloc: std.mem.Allocator) ![]u8 {
         var total: usize = 0;
         for (self.items.items, 0..) |e, i| {
             if (i > 0) total += 1;
             total += e.path.len;
         }
-        const out = try alloc.allocSentinel(u16, total, 0);
+        const out = try alloc.alloc(u8, total);
         var pos: usize = 0;
         for (self.items.items, 0..) |e, i| {
             if (i > 0) {
@@ -112,10 +113,10 @@ pub const List = struct {
         return out;
     }
 
-    /// Decodes newline-delimited UTF-16LE paths, deduplicating case-insensitively and capping at `max_entries`.
-    pub fn decode(self: *List, alloc: std.mem.Allocator, raw: []const u16) !void {
+    /// Decodes newline-delimited UTF-8 paths, deduplicating case-insensitively and capping at `max_entries`.
+    pub fn decode(self: *List, alloc: std.mem.Allocator, raw: []const u8) !void {
         self.clear(alloc);
-        var it = std.mem.splitAny(u16, raw, &.{ '\n', '\r', 0 });
+        var it = std.mem.splitAny(u8, raw, &.{ '\n', '\r', 0 });
         while (it.next()) |line| {
             const p = trimSlash(line);
             if (p.len == 0) continue;
@@ -127,7 +128,7 @@ pub const List = struct {
                 }
             }
             if (dup_found) continue;
-            const copy = try alloc.dupeSentinel(u16, p, 0);
+            const copy = try alloc.dupe(u8, p);
             errdefer alloc.free(copy);
             try self.items.append(alloc, .{ .path = copy, .exists = true });
             if (self.items.items.len >= max_entries) break;
@@ -148,7 +149,9 @@ pub fn loadRegistry(alloc: std.mem.Allocator, key: w.WSTR, value: w.WSTR, list: 
     var actual: u32 = size;
     if (w.RegGetValueW(w.HKEY_CURRENT_USER, key, value, w.RRF_RT_REG_SZ, null, buf.ptr, &actual) != 0) return;
     const n = @min(units, actual / 2);
-    list.decode(alloc, buf[0..n]) catch {};
+    const utf8 = util.wideToUtf8Alloc(alloc, std.mem.sliceTo(buf[0..n], 0)) catch return;
+    defer alloc.free(utf8);
+    list.decode(alloc, utf8) catch {};
 }
 
 pub fn saveRegistry(alloc: std.mem.Allocator, key: w.WSTR, value: w.WSTR, list: *const List) void {
@@ -158,91 +161,129 @@ pub fn saveRegistry(alloc: std.mem.Allocator, key: w.WSTR, value: w.WSTR, list: 
     }
     const encoded = list.encode(alloc) catch return;
     defer alloc.free(encoded);
-    _ = w.RegSetKeyValueW(w.HKEY_CURRENT_USER, key, value, w.REG_SZ, encoded.ptr, @intCast((encoded.len + 1) * 2));
+    const wide = std.unicode.wtf8ToWtf16LeAllocZ(alloc, encoded) catch return;
+    defer alloc.free(wide);
+    _ = w.RegSetKeyValueW(w.HKEY_CURRENT_USER, key, value, w.REG_SZ, wide.ptr, @intCast((wide.len + 1) * 2));
 }
 
 pub fn refreshExists(list: *List, want_dir: bool) void {
     for (list.items.items) |*e| {
-        const a = w.GetFileAttributesW(e.path);
+        var wp = util.WidePath.init(std.heap.smp_allocator, e.path) catch {
+            e.exists = false;
+            continue;
+        };
+        defer wp.deinit(std.heap.smp_allocator);
+        const a = w.GetFileAttributesW(wp.slice());
         e.exists = a != w.INVALID_FILE_ATTRIBUTES and ((a & w.FILE_ATTRIBUTE_DIRECTORY != 0) == want_dir);
     }
 }
 
 pub const DisplayParts = struct {
-    name: []const u16,
-    parent: []const u16,
+    name: []const u8,
+    parent: []const u8,
 };
 
-/// Splits a path into its final segment (`name`) and its parent folder (`parent`).
-pub fn splitDisplay(path: []const u16) DisplayParts {
+/// Splits a UTF-8 path into its final segment (`name`) and its parent folder (`parent`).
+pub fn splitDisplay(path: []const u8) DisplayParts {
     const s = trimSlash(path);
-    if (s.len <= 3) return .{ .name = s, .parent = &.{} };
-    const slash = std.mem.lastIndexOfAny(u16, s, &.{ '\\', '/' }) orelse return .{ .name = s, .parent = &.{} };
+    if (s.len <= 3) return .{ .name = s, .parent = "" };
+    const slash = std.mem.lastIndexOfAny(u8, s, &.{ '\\', '/' }) orelse return .{ .name = s, .parent = "" };
     const parent = if (slash == 2 and s[1] == ':') s[0..3] else s[0..slash];
     return .{ .name = s[slash + 1 ..], .parent = parent };
 }
 
-/// Truncates a long parent folder path from the middle/left while keeping drive prefix and nearest subfolders.
-pub fn truncateParent(parent: []const u16, max_chars: usize, buf: []u16) []const u16 {
-    if (parent.len <= max_chars) return parent;
-    if (max_chars == 0 or buf.len == 0) return &.{};
-    const cap = @min(max_chars, buf.len);
-    if (cap <= 3) {
-        const take = @min(parent.len, cap);
-        @memcpy(buf[0..take], parent[parent.len - take ..]);
-        return buf[0..take];
+/// Truncates a long UTF-8 parent folder path from the middle/left while keeping drive prefix
+/// and nearest subfolders (`max_chars` counts Unicode code points).
+pub fn truncateParent(parent: []const u8, max_chars: usize, buf: []u8) []const u8 {
+    const ellipsis = "\u{2026}";
+    if (countCodepoints(parent) <= max_chars) return parent;
+    if (max_chars == 0 or buf.len == 0) return "";
+    if (max_chars <= 3) {
+        const tail = suffixByCodepoints(parent, max_chars);
+        if (tail.len > buf.len) return "";
+        @memcpy(buf[0..tail.len], tail);
+        return buf[0..tail.len];
     }
 
     const has_drive = parent.len >= 3 and parent[1] == ':' and (parent[2] == '\\' or parent[2] == '/');
-    if (has_drive and cap >= 6) {
+    if (has_drive and max_chars >= 6) {
         // Format: "C:\…\tail"
-        const avail_tail = cap - 4; // X:\…
+        const avail_tail = max_chars - 4; // X:\…
         if (tailSegments(parent[3..], avail_tail)) |tail| {
-            buf[0] = parent[0];
-            buf[1] = ':';
-            buf[2] = '\\';
-            buf[3] = 0x2026;
-            @memcpy(buf[4..][0..tail.len], tail);
-            return buf[0 .. 4 + tail.len];
+            const need = 3 + ellipsis.len + tail.len;
+            if (need <= buf.len) {
+                buf[0] = parent[0];
+                buf[1] = ':';
+                buf[2] = '\\';
+                @memcpy(buf[3..][0..ellipsis.len], ellipsis);
+                @memcpy(buf[3 + ellipsis.len ..][0..tail.len], tail);
+                return buf[0..need];
+            }
         }
     }
 
-    if (tailSegments(parent, cap - 1)) |tail| {
-        buf[0] = 0x2026;
-        @memcpy(buf[1..][0..tail.len], tail);
-        return buf[0 .. 1 + tail.len];
+    if (tailSegments(parent, max_chars - 1)) |tail| {
+        const need = ellipsis.len + tail.len;
+        if (need <= buf.len) {
+            @memcpy(buf[0..ellipsis.len], ellipsis);
+            @memcpy(buf[ellipsis.len..][0..tail.len], tail);
+            return buf[0..need];
+        }
     }
 
-    const take = cap - 1;
-    buf[0] = 0x2026;
-    @memcpy(buf[1..][0..take], parent[parent.len - take ..]);
-    return buf[0 .. 1 + take];
+    const tail = suffixByCodepoints(parent, max_chars - 1);
+    const need = ellipsis.len + tail.len;
+    if (need > buf.len) return "";
+    @memcpy(buf[0..ellipsis.len], ellipsis);
+    @memcpy(buf[ellipsis.len..][0..tail.len], tail);
+    return buf[0..need];
 }
 
-fn tailSegments(path: []const u16, budget: usize) ?[]const u16 {
+fn countCodepoints(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |b| if ((b & 0xC0) != 0x80) {
+        n += 1;
+    };
+    return n;
+}
+
+fn suffixByCodepoints(s: []const u8, max_cp: usize) []const u8 {
+    var i: usize = s.len;
+    var count: usize = 0;
+    while (i > 0) {
+        i -= 1;
+        if ((s[i] & 0xC0) != 0x80) {
+            count += 1;
+            if (count == max_cp) return s[i..];
+        }
+    }
+    return s;
+}
+
+fn tailSegments(path: []const u8, budget: usize) ?[]const u8 {
     if (budget < 2) return null;
     var i: usize = 0;
     while (i < path.len) : (i += 1) {
         if (path[i] == '\\' or path[i] == '/') {
             const tail = path[i..];
-            if (tail.len <= budget and tail.len > 1) return tail;
+            if (tail.len > 1 and countCodepoints(tail) <= budget) return tail;
         }
     }
     return null;
 }
 
-fn trimSlash(p: []const u16) []const u16 {
+fn trimSlash(p: []const u8) []const u8 {
     var s = p;
     while (s.len > 3 and (s[s.len - 1] == '\\' or s[s.len - 1] == '/')) s = s[0 .. s.len - 1];
     if (s.len == 2 and s[1] == ':') return p[0..@min(p.len, 3)];
     return s;
 }
 
-fn fold(c: u16) u16 {
+fn fold(c: u8) u8 {
     return if (c >= 'A' and c <= 'Z') c + 32 else if (c == '/') '\\' else c;
 }
 
-fn eqlFold(a: []const u16, b: []const u16) bool {
+fn eqlFold(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (fold(x) != fold(y)) return false;
     return true;
@@ -253,41 +294,39 @@ test "MRU deduplication, case insensitivity, slash trimming, and capping" {
     var list: List = .{};
     defer list.deinit(gpa);
 
-    try std.testing.expect(list.record(gpa, L("C:\\Notes\\alpha.md")));
-    try std.testing.expect(list.record(gpa, L("C:\\Notes\\beta.md")));
+    try std.testing.expect(list.record(gpa, "C:\\Notes\\alpha.md"));
+    try std.testing.expect(list.record(gpa, "C:\\Notes\\beta.md"));
     // Recording same path in different case moves it to front without duplicating.
-    try std.testing.expect(list.record(gpa, L("c:/notes/ALPHA.md")));
+    try std.testing.expect(list.record(gpa, "c:/notes/ALPHA.md"));
     try std.testing.expectEqual(@as(usize, 2), list.items.items.len);
-    try std.testing.expectEqualSlices(u16, L("c:/notes/ALPHA.md"), list.items.items[0].path);
+    try std.testing.expectEqualStrings("c:/notes/ALPHA.md", list.items.items[0].path);
 
     // Recording same front item again returns false.
-    try std.testing.expect(!list.record(gpa, L("c:/notes/ALPHA.md")));
+    try std.testing.expect(!list.record(gpa, "c:/notes/ALPHA.md"));
 
     // Trailing slash normalized for folders, while drive root kept.
-    try std.testing.expect(list.record(gpa, L("C:\\Folder\\")));
-    try std.testing.expectEqualSlices(u16, L("C:\\Folder"), list.items.items[0].path);
-    try std.testing.expect(list.record(gpa, L("C:\\")));
-    try std.testing.expectEqualSlices(u16, L("C:\\"), list.items.items[0].path);
+    try std.testing.expect(list.record(gpa, "C:\\Folder\\"));
+    try std.testing.expectEqualStrings("C:\\Folder", list.items.items[0].path);
+    try std.testing.expect(list.record(gpa, "C:\\"));
+    try std.testing.expectEqualStrings("C:\\", list.items.items[0].path);
 
     // Cap at max_entries (12).
-    var buf: [64]u16 = undefined;
+    var buf: [64]u8 = undefined;
     var i: usize = 0;
     while (i < 20) : (i += 1) {
-        const prefix = L("C:\\dir\\item");
-        @memcpy(buf[0..prefix.len], prefix);
-        buf[prefix.len] = @intCast('A' + i);
-        _ = list.record(gpa, buf[0 .. prefix.len + 1]);
+        const s = std.fmt.bufPrint(&buf, "C:\\dir\\item{c}", .{@as(u8, @intCast('A' + i))}) catch unreachable;
+        _ = list.record(gpa, s);
     }
     try std.testing.expectEqual(max_entries, list.items.items.len);
-    try std.testing.expectEqualSlices(u16, L("C:\\dir\\itemT"), list.items.items[0].path);
+    try std.testing.expectEqualStrings("C:\\dir\\itemT", list.items.items[0].path);
 }
 
 test "MRU encode and decode round-trip with dedup and cap" {
     const gpa = std.testing.allocator;
     var src: List = .{};
     defer src.deinit(gpa);
-    _ = src.record(gpa, L("C:\\a\\one.md"));
-    _ = src.record(gpa, L("C:\\b\\two.md"));
+    _ = src.record(gpa, "C:\\a\\one.md");
+    _ = src.record(gpa, "C:\\b\\two.md");
     const encoded = try src.encode(gpa);
     defer gpa.free(encoded);
 
@@ -295,31 +334,31 @@ test "MRU encode and decode round-trip with dedup and cap" {
     defer dst.deinit(gpa);
     try dst.decode(gpa, encoded);
     try std.testing.expectEqual(@as(usize, 2), dst.items.items.len);
-    try std.testing.expectEqualSlices(u16, L("C:\\b\\two.md"), dst.items.items[0].path);
-    try std.testing.expectEqualSlices(u16, L("C:\\a\\one.md"), dst.items.items[1].path);
+    try std.testing.expectEqualStrings("C:\\b\\two.md", dst.items.items[0].path);
+    try std.testing.expectEqualStrings("C:\\a\\one.md", dst.items.items[1].path);
 
     // Decode handles duplicate case variants, CRLF, and empty lines.
-    try dst.decode(gpa, L("C:\\x\\a.md\r\n\r\nC:\\X\\A.MD\nC:\\y\\b.md\\"));
+    try dst.decode(gpa, "C:\\x\\a.md\r\n\r\nC:\\X\\A.MD\nC:\\y\\b.md\\");
     try std.testing.expectEqual(@as(usize, 2), dst.items.items.len);
-    try std.testing.expectEqualSlices(u16, L("C:\\x\\a.md"), dst.items.items[0].path);
-    try std.testing.expectEqualSlices(u16, L("C:\\y\\b.md"), dst.items.items[1].path);
+    try std.testing.expectEqualStrings("C:\\x\\a.md", dst.items.items[0].path);
+    try std.testing.expectEqualStrings("C:\\y\\b.md", dst.items.items[1].path);
 }
 
 test "MRU display split and parent truncation" {
-    const p1 = splitDisplay(L("C:\\Users\\alice\\notes\\guide.md"));
-    try std.testing.expectEqualSlices(u16, L("guide.md"), p1.name);
-    try std.testing.expectEqualSlices(u16, L("C:\\Users\\alice\\notes"), p1.parent);
+    const p1 = splitDisplay("C:\\Users\\alice\\notes\\guide.md");
+    try std.testing.expectEqualStrings("guide.md", p1.name);
+    try std.testing.expectEqualStrings("C:\\Users\\alice\\notes", p1.parent);
 
-    const p2 = splitDisplay(L("C:\\notes\\"));
-    try std.testing.expectEqualSlices(u16, L("notes"), p2.name);
-    try std.testing.expectEqualSlices(u16, L("C:\\"), p2.parent);
+    const p2 = splitDisplay("C:\\notes\\");
+    try std.testing.expectEqualStrings("notes", p2.name);
+    try std.testing.expectEqualStrings("C:\\", p2.parent);
 
-    const p3 = splitDisplay(L("C:\\"));
-    try std.testing.expectEqualSlices(u16, L("C:\\"), p3.name);
+    const p3 = splitDisplay("C:\\");
+    try std.testing.expectEqualStrings("C:\\", p3.name);
     try std.testing.expectEqual(@as(usize, 0), p3.parent.len);
 
-    var buf: [64]u16 = undefined;
-    const t = truncateParent(L("C:\\Users\\alice\\Documents\\vault\\chapter1"), 24, &buf);
-    try std.testing.expect(t.len <= 24);
-    try std.testing.expectEqualSlices(u16, L("C:\\\u{2026}\\vault\\chapter1"), t);
+    var buf: [96]u8 = undefined;
+    const t = truncateParent("C:\\Users\\alice\\Documents\\vault\\chapter1", 24, &buf);
+    try std.testing.expect(countCodepoints(t) <= 24);
+    try std.testing.expectEqualStrings("C:\\\u{2026}\\vault\\chapter1", t);
 }

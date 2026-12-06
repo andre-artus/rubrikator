@@ -490,7 +490,10 @@ pub const App = struct {
         if (readme == null) self.file_tree.clearCurrent();
         self.file_tree.open(clean);
         self.syncWatches();
-        self.recentList().record(.folder, clean);
+        if (util.wideToUtf8Alloc(self.gpa, clean)) |u8_dir| {
+            defer self.gpa.free(u8_dir);
+            self.recentList().record(.folder, u8_dir);
+        } else |_| {}
         self.updateWelcome();
         if (readme) |z| return self.openFile(z);
         self.doc.clear("Pick a Markdown file from the folder.");
@@ -542,7 +545,10 @@ pub const App = struct {
             var u8buf: [1024]u8 = undefined;
             self.setStatus("{s}", .{util.utf16ToUtf8Buf(d.docPath(), &u8buf)});
             self.file_tree.showFile(d.docPath());
-            self.recentList().record(.file, d.docPath());
+            if (util.wideToUtf8Alloc(self.gpa, d.docPath())) |u8_doc| {
+                defer self.gpa.free(u8_doc);
+                self.recentList().record(.file, u8_doc);
+            } else |_| {}
             self.syncWatches();
         }
         self.updateWelcome();
@@ -623,17 +629,18 @@ pub const App = struct {
     pub fn openLastFolder(self: *App) void {
         const dir = self.saved.lastFolder();
         if (dir.len == 0) return;
-        var buf: [util.max_path]u16 = undefined;
-        @memcpy(buf[0..dir.len], dir);
-        buf[dir.len] = 0;
-        const z = buf[0..dir.len :0];
-        if (util.isFolder(z)) self.openFolder(z);
+        var wp = util.WidePath.init(self.gpa, dir) catch return;
+        defer wp.deinit(self.gpa);
+        if (util.isFolder(wp.slice())) self.openFolder(wp.slice());
     }
 
     fn onCloseRequested(self: *App, _: *bool) void {
         self.saved.sidebar = self.sidebar_shown;
         self.saved.tab = @intCast(@min(self.tabs.selected, 2));
-        self.saved.setFolder(self.file_tree.folder());
+        if (util.wideToUtf8Alloc(self.gpa, self.file_tree.folder())) |u8_dir| {
+            defer self.gpa.free(u8_dir);
+            self.saved.setFolder(u8_dir);
+        } else |_| self.saved.setFolder("");
         self.saved.sidebar_width = @intFromFloat(std.math.clamp(self.split.firstSize(), 120, 4000));
         self.saved.zoom = @intFromFloat(std.math.clamp(@round(self.doc.res.zoom * 100), 50, 300));
         if (self.ui.window) |win| if (win.placement()) |pl| {
@@ -828,12 +835,14 @@ pub const App = struct {
     }
 
     fn onRecentOpen(self: *App, r: *recent.Recent) void {
-        if (!util.exists(r.chosen)) return self.setStatus("That {s} no longer exists", .{if (r.chosen_kind == .folder) "folder" else "file"});
+        if (!util.existsUtf8(r.chosen)) return self.setStatus("That {s} no longer exists", .{if (r.chosen_kind == .folder) "folder" else "file"});
+        var wp = util.WidePath.init(self.gpa, r.chosen) catch return;
+        defer wp.deinit(self.gpa);
         switch (r.chosen_kind) {
-            .folder => self.openFolder(r.chosen),
+            .folder => self.openFolder(wp.slice()),
             .file => {
                 if (self.doc.doc != null) self.doc.pushHistory();
-                self.openFile(r.chosen);
+                self.openFile(wp.slice());
             },
         }
     }
