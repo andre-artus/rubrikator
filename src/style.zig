@@ -116,7 +116,7 @@ pub const DocumentStyle = struct {
     pub fn collectWarnings(self: *const DocumentStyle, out: *warnings.List) void {
         for (self.diags.items) |d| {
             out.add(.{
-                .source = .svg, // CSS/stylesheet diagnostic
+                .source = .css,
                 .kind = d.kind,
                 .origin = d.origin,
                 .file = d.file,

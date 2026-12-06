@@ -150,6 +150,8 @@ pub const DocView = struct {
 
     /// A document was loaded or reloaded, or its layout changed (title, contents, warnings).
     on_change: lt.Callback(*DocView) = .none,
+    /// About to resolve stylesheets, links and macros for `docPath()` (so the app can update the root).
+    on_before_load: lt.Callback(*DocView) = .none,
     /// The scroll position changed (the contents' current section).
     on_scroll: lt.Callback(*DocView) = .none,
     /// The first frame was drawn (startup timing).
@@ -347,7 +349,10 @@ pub const DocView = struct {
             self.jumped_block = @intCast(i);
             self.on_jump.call(self);
         }
-        if (self.find_open) self.refreshMatches();
+        if (self.find_open) {
+            self.refreshMatches();
+            self.on_find.call(self);
+        }
         self.layout_ms = util.msSince(t0);
         self.last_commit = util.qpc();
         self.on_change.call(self);
@@ -476,6 +481,7 @@ pub const DocView = struct {
         self.file_time = if (stats) |st| st.mtime else util.lastWriteTime(z);
         self.file_size = if (stats) |st| st.size else src.len;
         self.file_utf16 = file_is_utf16;
+        self.on_before_load.call(self);
         self.clearWatched();
         self.loadStylesheets(d);
         self.checkLinks(d);
@@ -486,16 +492,27 @@ pub const DocView = struct {
             self.anchor_len = 0;
         }
         self.laid_w = -1;
+        self.hdrag = null;
+        self.selecting = false;
+        self.stopAutoscroll();
         self.down_link = null;
         self.down_checkbox = null;
         self.v.checkbox_hover = null;
         if (keep_scroll) self.syncLightbox() else self.closeLightbox();
         self.undo.clear();
+        self.persist_warn_len = 0;
         self.setHoverLink(null);
         self.sel_a = 0;
         self.sel_b = 0;
         self.caret_x = null;
         self.expand_hist.clear();
+        if (self.find_open) {
+            self.refreshMatches();
+            self.on_find.call(self);
+        } else {
+            self.matches.clearRetainingCapacity();
+            self.match_current = null;
+        }
         if (self.caret_browsing) {
             const p = if (keep_scroll) d.clampNavPos(self.caret_pos) else d.firstNavPos();
             if (p) |pos| {
@@ -528,6 +545,9 @@ pub const DocView = struct {
         self.anchor_len = 0;
         self.clearWatched();
         self.laid_w = -1;
+        self.hdrag = null;
+        self.selecting = false;
+        self.stopAutoscroll();
         self.down_link = null;
         self.down_checkbox = null;
         self.v.checkbox_hover = null;
@@ -1475,9 +1495,11 @@ pub const DocView = struct {
     fn refreshMatches(self: *DocView) void {
         const d = self.doc orelse return;
         d.findAll(gpa, self.find_query[0..self.find_len], &self.matches) catch {};
-        if (self.match_current) |i| if (i >= self.matches.items.len) {
-            self.match_current = if (self.matches.items.len > 0) 0 else null;
-        };
+        if (self.matches.items.len == 0) {
+            self.match_current = null;
+        } else if (self.match_current == null or self.match_current.? >= self.matches.items.len) {
+            self.match_current = 0;
+        }
     }
 
     /// F3 / Shift+F3: the next or previous match (wrapping).
@@ -1521,8 +1543,9 @@ pub const DocView = struct {
     /// Scrolls so the current match is comfortably in view (about a third down), sideways too.
     fn scrollToMatch(self: *DocView) void {
         const d = self.doc orelse return;
-        const i = self.match_current orelse return;
         if (!self.laidOut()) self.relayout();
+        const i = self.match_current orelse return;
+        if (i >= self.matches.items.len) return;
         self.v.ensurePos(&self.res, d, &self.imgs, self.matches.items[i].start);
         self.v.revealX(d, self.matches.items[i]);
         const r = self.v.rangeTop(d, self.matches.items[i]) orelse return;
@@ -1970,7 +1993,11 @@ pub const DocView = struct {
         const d = self.doc orelse return self.closeLightbox();
         const r = self.base.contentRect();
         self.lb.syncDocument(d, &self.imgs, r.w, r.h);
-        if (!self.lb.open) self.closeLightbox();
+        if (!self.lb.open) {
+            self.vbar.base.setVisible(true);
+            self.updateCursor();
+            self.base.invalidate();
+        }
     }
 
     fn lbAction(self: *DocView, b: lightbox.Button) void {

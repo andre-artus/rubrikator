@@ -131,11 +131,17 @@ pub const FileTree = struct {
 
     /// Shows `dir` at the top of the tree.
     pub fn open(self: *FileTree, dir: []const u16) void {
+        self.openDir(dir, false);
+    }
+
+    fn openDir(self: *FileTree, dir: []const u16, notify_root: bool) void {
         const p = files.trimSlash(dir);
         if (p.len == 0 or p.len >= self.dir.len) return;
         self.rememberExpanded();
+        self.clearSaved();
         @memcpy(self.dir[0..p.len], p);
         self.dir_len = p.len;
+        if (notify_root) self.on_root.call(self);
         self.rebuild();
         self.restoreExpanded();
     }
@@ -195,13 +201,18 @@ pub const FileTree = struct {
         if (!self.hasFolder() or !files.isUnder(parent, self.folder())) {
             var buf: [util.max_path]u16 = undefined;
             @memcpy(buf[0..parent.len], parent);
-            self.open(buf[0..parent.len]);
-            self.on_root.call(self);
+            self.openDir(buf[0..parent.len], true);
         } else self.revealCurrent();
     }
 
     /// Reads the top folder again (keeping what was expanded is the "remember" extra's job).
     pub fn rebuild(self: *FileTree) void {
+        self.up.setEnabled(files.parentOf(self.folder()) != null);
+        // The folder's name; the whole path in its tooltip.
+        const full = util.utf16ToUtf8Buf(self.folder(), &self.crumb_buf);
+        self.crumb.widget().setTooltip(full) catch {};
+        var nbuf: [512]u8 = undefined;
+        self.crumb.setText(util.utf16ToUtf8Buf(files.lastSegment(self.folder()), &nbuf)) catch {};
         if (self.filtering) return self.applyFilter();
         self.syncing = true;
         defer self.syncing = false;
@@ -211,12 +222,6 @@ pub const FileTree = struct {
         self.tree.widget().setVisible(any);
         self.empty.setText(if (!self.hasFolder()) "No folder open" else "No Markdown files here") catch {};
         self.empty.widget().setVisible(!any);
-        self.up.setEnabled(files.parentOf(self.folder()) != null);
-        // The folder's name; the whole path in its tooltip.
-        const full = util.utf16ToUtf8Buf(self.folder(), &self.crumb_buf);
-        self.crumb.widget().setTooltip(full) catch {};
-        var nbuf: [512]u8 = undefined;
-        self.crumb.setText(util.utf16ToUtf8Buf(files.lastSegment(self.folder()), &nbuf)) catch {};
         self.revealCurrent();
     }
 
@@ -451,8 +456,7 @@ pub const FileTree = struct {
         const parent = files.parentOf(self.folder()) orelse return;
         var buf: [util.max_path]u16 = undefined;
         @memcpy(buf[0..parent.len], parent);
-        self.open(buf[0..parent.len]);
-        self.on_root.call(self);
+        self.openDir(buf[0..parent.len], true);
     }
 
     fn onUp(self: *FileTree, _: *lt.Button) void {
@@ -500,7 +504,7 @@ pub const FileTree = struct {
     }
 
     fn onFilterChange(self: *FileTree, tb: *lt.TextBox) void {
-        const on = tb.text().len > 0;
+        const on = std.mem.trim(u8, tb.text(), " \t\r\n").len > 0;
         if (on and !self.filtering) {
             self.clearSaved();
             self.saveOpen(null);
@@ -528,7 +532,12 @@ pub const FileTree = struct {
         const index = self.index orelse return;
         index.ensure(5000);
         var q16: [256]u16 = undefined;
-        const query = util.utf8ToUtf16z(self.filter_box.text(), &q16) orelse return;
+        const query = util.utf8ToUtf16z(self.filter_box.text(), &q16) orelse {
+            self.tree.widget().setVisible(false);
+            self.empty.setText("No matching files") catch {};
+            self.empty.widget().setVisible(true);
+            return;
+        };
         var matches: std.ArrayList(Match) = .empty;
         defer matches.deinit(self.gpa);
         for (index.entries.items) |*e| if (files.scoreMatch(e.name, e.rel, query)) |sc| {

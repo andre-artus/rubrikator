@@ -1,6 +1,7 @@
 //! Minimal hand-written Direct2D / DirectWrite COM bindings.
 //! Vtable slots we don't call are padded; slot numbers are noted for reference.
 
+const std = @import("std");
 const w = @import("win32.zig");
 const HRESULT = w.HRESULT;
 const BOOL = w.BOOL;
@@ -568,10 +569,36 @@ pub const TextLayout = extern struct {
         if (!succeeded(self.vtbl.HitTestTextPosition(self, pos, w.FALSE, &px, &py, &m))) return null;
         return .{ .x = px, .y = m.top, .h = m.height };
     }
+    pub const RangeRects = struct {
+        items: []HitTestMetrics,
+        owned: ?[]HitTestMetrics = null,
+
+        pub fn deinit(self: RangeRects, alloc: std.mem.Allocator) void {
+            if (self.owned) |b| alloc.free(b);
+        }
+    };
+
     /// Fills `out` with the rectangles covering a text range; returns how many.
     pub fn rangeRects(self: *TextLayout, start: u32, len: u32, out: []HitTestMetrics) []HitTestMetrics {
         var n: u32 = 0;
         if (!succeeded(self.vtbl.HitTestTextRange(self, start, len, 0, 0, out.ptr, @intCast(out.len), &n))) return out[0..0];
         return out[0..@min(n, out.len)];
+    }
+
+    /// Like `rangeRects`, retrying with a heap allocation if the range spans more rectangles
+    /// than `out` can hold (`E_NOT_SUFFICIENT_BUFFER`).
+    pub fn rangeRectsAlloc(self: *TextLayout, alloc: std.mem.Allocator, start: u32, len: u32, out: []HitTestMetrics) RangeRects {
+        var n: u32 = 0;
+        if (succeeded(self.vtbl.HitTestTextRange(self, start, len, 0, 0, out.ptr, @intCast(out.len), &n))) {
+            return .{ .items = out[0..@min(n, out.len)] };
+        }
+        if (n <= out.len) return .{ .items = out[0..0] };
+        const buf = alloc.alloc(HitTestMetrics, n) catch return .{ .items = out[0..0] };
+        var got: u32 = 0;
+        if (!succeeded(self.vtbl.HitTestTextRange(self, start, len, 0, 0, buf.ptr, @intCast(buf.len), &got))) {
+            alloc.free(buf);
+            return .{ .items = out[0..0] };
+        }
+        return .{ .items = buf[0..@min(got, buf.len)], .owned = buf };
     }
 };

@@ -206,9 +206,10 @@ pub fn decode(f: *Factory, path: [:0]const u16, max_side: u32, alloc: @import("s
         2 => TransformFlipHorizontal,
         3 => TransformRotate180,
         4 => TransformFlipVertical,
-        5 => TransformRotate90 | TransformFlipHorizontal,
+        // IWICBitmapFlipRotator applies flip first, then rotation.
+        5 => TransformRotate270 | TransformFlipHorizontal,
         6 => TransformRotate90,
-        7 => TransformRotate270 | TransformFlipHorizontal,
+        7 => TransformRotate90 | TransformFlipHorizontal,
         8 => TransformRotate270,
         else => 0,
     };

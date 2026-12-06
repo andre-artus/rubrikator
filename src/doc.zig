@@ -2008,7 +2008,7 @@ const Builder = struct {
             .table_row => b.col = 0,
             .table_cell => |cell| {
                 b.cell_sep = b.textLen();
-                if (b.cell_sep > 0) try b.doc.text.append(b.gpa, 0);
+                if (b.cell_sep > 0 or b.col > 0 or b.row > 0) try b.doc.text.append(b.gpa, 0);
                 b.in_cell = true;
                 b.cell_text = b.textLen();
                 b.run_floor = @intCast(b.doc.runs.items.len);
@@ -3758,4 +3758,17 @@ test "resolveMatchAtSourceOffset jumps to the exact occurrence in repeated block
     const j3 = d.resolveMatchAtSourceOffset(gpa, @intCast(off_cell), q, std.unicode.utf8ToUtf16LeStringLiteral("cell "), std.unicode.utf8ToUtf16LeStringLiteral(" delta"));
     try std.testing.expectEqual(@as(?usize, 3), j3.block);
     try std.testing.expect(j3.span.?.start > j2.span.?.start);
+}
+
+test "empty top-left table cell at document start separates cleanly from cell 1" {
+    const gpa = std.testing.allocator;
+    const d = try parse(gpa, "| | Metric A | Metric B |\n|---|---|---|\n| row1 | 1 | 2 |\n", .github);
+    defer d.deinit();
+    const cells = d.cellsOf(d.blocks.items[0].cells);
+    try std.testing.expect(cells.len >= 3);
+    try std.testing.expectEqual(@as(u32, 0), cells[0].text.len);
+    try std.testing.expect(cells[1].text.start > cells[0].text.start);
+    // Stepping right from offset 0 advances into cell 1 rather than staying trapped at 0.
+    const next = d.stepRight(cells[0].text.start);
+    try std.testing.expectEqual(cells[1].text.start, next);
 }

@@ -238,6 +238,7 @@ pub const App = struct {
         self.doc.message = welcome_text;
         if (self.saved.zoom != 100) self.doc.zoom(@as(f32, @floatFromInt(self.saved.zoom)) / 100);
         self.doc.on_change = .of(App, self, onDocChange);
+        self.doc.on_before_load = .of(App, self, onDocBeforeLoad);
         self.doc.on_scroll = .of(App, self, onDocScroll);
         self.doc.find_by_name = .{ .ctx = self, .func = findByName };
         self.doc.on_jump = .of(App, self, onDocJump);
@@ -446,10 +447,22 @@ pub const App = struct {
         gpa.free(picked);
     }
 
+    /// Explorer's `"%V"` on a drive root (`D:\`) arrives as `D:"` because `\"` escapes `"`.
+    fn normalizeInputPath(path: []const u8, buf: *[util.max_path]u8) []const u8 {
+        if (path.len >= 3 and path.len <= buf.len and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and path[path.len - 1] == '"') {
+            @memcpy(buf[0 .. path.len - 1], path[0 .. path.len - 1]);
+            buf[path.len - 1] = '\\';
+            return buf[0..path.len];
+        }
+        return path;
+    }
+
     /// Opens a file or a folder (relative paths are resolved).
     pub fn openPath(self: *App, path: []const u8) void {
+        var norm_buf: [util.max_path]u8 = undefined;
+        const norm = normalizeInputPath(path, &norm_buf);
         var buf: [util.max_path]u16 = undefined;
-        const full = util.fullPath(path, &buf) orelse return self.setStatus("Can't open {s}", .{path});
+        const full = util.fullPath(norm, &buf) orelse return self.setStatus("Can't open {s}", .{path});
         if (util.isFolder(full)) return self.openFolder(full);
         if (!util.exists(full)) return self.setStatus("{s} doesn't exist", .{path});
         self.openFile(full);
@@ -497,6 +510,17 @@ pub const App = struct {
     }
 
     // ------------------------------------------------------------ document
+
+    /// Ensures `doc.root` and `index` match the incoming document's folder before stylesheets,
+    /// macros and wiki links are resolved during `loadFile`.
+    fn onDocBeforeLoad(self: *App, d: *DocView) void {
+        const file = d.docPath();
+        const slash = std.mem.lastIndexOfScalar(u16, file, '\\') orelse return;
+        const parent = if (slash == 2 and file.len > 2 and file[1] == ':') file[0..3] else file[0..slash];
+        if (!self.file_tree.hasFolder() or !files.isUnder(parent, self.file_tree.folder())) {
+            self.setRoot(parent);
+        }
+    }
 
     fn onDocChange(self: *App, d: *DocView) void {
         self.updateTitle();
@@ -1350,4 +1374,9 @@ test "relative folder link resolution and README lookup" {
     const docs_dir = util.fullPath("docs", &docs_buf).?;
     try std.testing.expect(util.isFolder(docs_dir));
     try std.testing.expect(App.findFolderDoc(docs_dir, &doc_buf) == null);
+
+    // Explorer `"%V"` on a drive root arrives as `D:"` due to `\"` quote escaping.
+    var nbuf: [util.max_path]u8 = undefined;
+    try std.testing.expectEqualStrings("D:\\", App.normalizeInputPath("D:\"", &nbuf));
+    try std.testing.expectEqualStrings("notes", App.normalizeInputPath("notes", &nbuf));
 }

@@ -113,6 +113,13 @@ pub const SearchPanel = struct {
             return;
         }
         index.ensure(5000);
+        if (index.entries.items.len == 0) {
+            self.active_gen = self.worker.cancel();
+            self.searching = false;
+            self.showBatch(null);
+            self.summary.setText("No matches") catch {};
+            return;
+        }
         const targets = self.gpa.alloc(search.Target, index.entries.items.len) catch return;
         defer self.gpa.free(targets);
         for (index.entries.items, 0..) |e, i| targets[i] = .{ .path = e.path, .rel = e.rel };

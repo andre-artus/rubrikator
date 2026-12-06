@@ -6,7 +6,7 @@
 const std = @import("std");
 const qdiag = @import("qdiag");
 
-pub const Source = enum { utf8, markdown, math, svg, file };
+pub const Source = enum { utf8, markdown, math, css, svg, file };
 
 pub const Entry = struct {
     source: Source,
@@ -110,9 +110,17 @@ pub const List = struct {
         for (self.items.items) |e| {
             h.update(&.{ @intFromEnum(e.source), @intFromEnum(e.kind) });
             h.update(e.origin);
+            h.update(&.{0});
             h.update(e.file);
+            h.update(&.{0});
             h.update(e.message);
+            h.update(&.{0});
             h.update(e.fallback);
+            h.update(&.{0});
+            h.update(std.mem.asBytes(&e.location.line));
+            h.update(std.mem.asBytes(&e.location.column));
+            const blk: u32 = e.block orelse std.math.maxInt(u32);
+            h.update(std.mem.asBytes(&blk));
             h.update(std.mem.asBytes(&e.count));
         }
         return h.final();
@@ -175,6 +183,7 @@ pub const List = struct {
         var n_md: u32 = 0;
         var n_math: u32 = 0;
         var n_font: u32 = 0;
+        var n_css: u32 = 0;
         var n_svg: u32 = 0;
         var n_file: u32 = 0;
         for (self.items.items) |e| {
@@ -188,6 +197,8 @@ pub const List = struct {
                 n_font += e.count;
             } else if (e.source == .math) {
                 n_math += e.count;
+            } else if (e.source == .css) {
+                n_css += e.count;
             } else {
                 n_svg += e.count;
             }
@@ -199,6 +210,7 @@ pub const List = struct {
         appendCat(&w, &first, n_md, "Markdown issue", "Markdown issues");
         appendCat(&w, &first, n_math, "math issue", "math issues");
         appendCat(&w, &first, n_font, "font fallback", "font fallbacks");
+        appendCat(&w, &first, n_css, "CSS issue", "CSS issues");
         appendCat(&w, &first, n_svg, "SVG issue", "SVG issues");
         if (self.dropped > 0) appendCat(&w, &first, self.dropped, "more", "more");
         return w.buffered();
@@ -401,4 +413,27 @@ test "copy formatting includes file names for both external and document diagnos
             "D:\\docs\\chapter1.md: math: unsupported: unknown or unsupported command '\\foo'",
         all,
     );
+}
+
+test "CSS warnings group as CSS issues and signature tracks location and block" {
+    var a = List.init(std.testing.allocator);
+    defer a.deinit();
+    a.add(.{ .source = .css, .kind = .unsupported, .origin = "rubrikator.css", .location = .{ .line = 4, .column = 2 }, .message = "unknown property", .block = null });
+    a.add(.{ .source = .math, .kind = .unsupported, .origin = "math", .message = "bad macro", .block = 1 });
+    var buf: [256]u8 = undefined;
+    const sum = a.formatSummary(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, sum, "1 CSS issue") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sum, "SVG") == null);
+
+    var b = List.init(std.testing.allocator);
+    defer b.deinit();
+    b.add(.{ .source = .css, .kind = .unsupported, .origin = "rubrikator.css", .location = .{ .line = 10, .column = 2 }, .message = "unknown property", .block = null });
+    b.add(.{ .source = .math, .kind = .unsupported, .origin = "math", .message = "bad macro", .block = 1 });
+    try std.testing.expect(a.signature() != b.signature());
+
+    var c = List.init(std.testing.allocator);
+    defer c.deinit();
+    c.add(.{ .source = .css, .kind = .unsupported, .origin = "rubrikator.css", .location = .{ .line = 4, .column = 2 }, .message = "unknown property", .block = 2 });
+    c.add(.{ .source = .math, .kind = .unsupported, .origin = "math", .message = "bad macro", .block = 1 });
+    try std.testing.expect(a.signature() != c.signature());
 }

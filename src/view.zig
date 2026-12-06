@@ -82,7 +82,7 @@ pub const Res = struct {
             var msg: [192]u8 = undefined;
             const s = std.fmt.bufPrint(&msg, "CSS {s} font '{s}' is not installed", .{ role, name }) catch continue;
             out.add(.{
-                .source = .svg,
+                .source = .css,
                 .kind = .missing_font,
                 .origin = "stylesheet",
                 .message = s,
@@ -1092,9 +1092,10 @@ pub const View = struct {
                     if (span.len > 0 and span.start == c.text.start + c.text.len) continue;
                     const l = lay orelse return .{ .y = it.y + t.row_y[c.row], .h = t.row_y[c.row + 1] - t.row_y[c.row] };
                     var rects: [4]d2d.HitTestMetrics = undefined;
-                    const r = l.rangeRects(span.start - c.text.start, span.len, &rects);
+                    const rr = l.rangeRectsAlloc(std.heap.smp_allocator, span.start - c.text.start, span.len, &rects);
+                    defer rr.deinit(std.heap.smp_allocator);
                     const top = it.y + t.row_y[c.row] + theme.cell_pad_y;
-                    return if (r.len > 0) .{ .y = top + r[0].top, .h = r[0].height } else .{ .y = top, .h = 20 };
+                    return if (rr.items.len > 0) .{ .y = top + rr.items[0].top, .h = rr.items[0].height } else .{ .y = top, .h = 20 };
                 }
                 continue;
             }
@@ -1103,8 +1104,9 @@ pub const View = struct {
             if (it.formula) |f| return .{ .y = it.fy, .h = f.height() };
             const l = it.text orelse return .{ .y = it.y, .h = it.h };
             var rects: [4]d2d.HitTestMetrics = undefined;
-            const r = l.rangeRects(span.start - b.text.start, span.len, &rects);
-            return if (r.len > 0) .{ .y = it.ty + r[0].top, .h = r[0].height } else .{ .y = it.y, .h = it.h };
+            const rr = l.rangeRectsAlloc(std.heap.smp_allocator, span.start - b.text.start, span.len, &rects);
+            defer rr.deinit(std.heap.smp_allocator);
+            return if (rr.items.len > 0) .{ .y = it.ty + rr.items[0].top, .h = rr.items[0].height } else .{ .y = it.y, .h = it.h };
         }
         return null;
     }
@@ -1294,6 +1296,7 @@ pub const View = struct {
 
     /// Scrolls block `i` to `sx` (clamped). Returns true if it moved.
     pub fn setScrollX(v: *View, i: usize, sx: f32) bool {
+        if (i >= v.items.len) return false;
         const it = &v.items[i];
         const n = std.math.clamp(sx, 0, it.sw);
         if (n == it.sx) return false;
@@ -1321,17 +1324,19 @@ pub const View = struct {
             for (doc.cellsOf(b.cells), t.cells) |c, lay| {
                 if (span.start < c.text.start or span.start > c.text.start + c.text.len) continue;
                 const l = lay orelse return;
-                const r = l.rangeRects(span.start - c.text.start, span.len, &rects);
-                if (r.len == 0) return;
-                x0 = it.x + t.col_x[c.col] + theme.cell_pad_x + r[0].left;
-                x1 = x0 + r[0].width;
+                const rr = l.rangeRectsAlloc(std.heap.smp_allocator, span.start - c.text.start, span.len, &rects);
+                defer rr.deinit(std.heap.smp_allocator);
+                if (rr.items.len == 0) return;
+                x0 = it.x + t.col_x[c.col] + theme.cell_pad_x + rr.items[0].left;
+                x1 = x0 + rr.items[0].width;
                 break;
             } else return;
         } else if (it.text) |l| {
-            const r = l.rangeRects(span.start - b.text.start, span.len, &rects);
-            if (r.len == 0) return;
-            x0 = it.tx + r[0].left;
-            x1 = x0 + r[0].width;
+            const rr = l.rangeRectsAlloc(std.heap.smp_allocator, span.start - b.text.start, span.len, &rects);
+            defer rr.deinit(std.heap.smp_allocator);
+            if (rr.items.len == 0) return;
+            x0 = it.tx + rr.items[0].left;
+            x1 = x0 + rr.items[0].width;
         } else return;
         const margin: f32 = 24;
         if (x0 - it.sx >= it.x + margin and x1 - it.sx <= it.x + it.w - margin) return; // already in view
@@ -1634,7 +1639,9 @@ fn fillRange(rt: *d2d.RenderTarget, brush: *d2d.SolidColorBrush, lay: *TextLayou
     const hi = @min(b, span.start + span.len);
     if (hi <= lo) return;
     var rects: [64]d2d.HitTestMetrics = undefined;
-    for (lay.rangeRects(lo - span.start, hi - lo, &rects)) |m| {
+    const rr = lay.rangeRectsAlloc(std.heap.smp_allocator, lo - span.start, hi - lo, &rects);
+    defer rr.deinit(std.heap.smp_allocator);
+    for (rr.items) |m| {
         rt.fillRect(.{ .left = x + m.left, .top = y + m.top, .right = x + m.left + @max(m.width, 3), .bottom = y + m.top + m.height }, brush);
     }
 }
@@ -1651,7 +1658,9 @@ fn paintInlineCode(rt: *d2d.RenderTarget, res: *const Res, doc: *const dm.Doc, r
     for (doc.runsOf(runs)) |r| {
         if (!r.style.code or r.len == 0) continue;
         var rects: [16]d2d.HitTestMetrics = undefined;
-        for (t.rangeRects(r.start - base, r.len, &rects)) |m| {
+        const rr = t.rangeRectsAlloc(std.heap.smp_allocator, r.start - base, r.len, &rects);
+        defer rr.deinit(std.heap.smp_allocator);
+        for (rr.items) |m| {
             rt.fillRoundedRect(.{
                 .left = x + m.left - 3,
                 .top = y + m.top + 2,
