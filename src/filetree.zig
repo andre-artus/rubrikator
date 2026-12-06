@@ -179,6 +179,11 @@ pub const FileTree = struct {
         self.revealCurrent();
     }
 
+    /// Clears the remembered current document (when a folder opens with no document).
+    pub fn clearCurrent(self: *FileTree) void {
+        self.current_len = 0;
+    }
+
     /// Shows the folder holding `file`: within the tree if it's under the top folder, else
     /// as the new top folder. Then reveals and selects the file.
     pub fn showFile(self: *FileTree, file: []const u16) void {

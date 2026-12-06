@@ -9,7 +9,7 @@ pub const Ink = enum {
     text,
     muted,
     heading,
-    link, // stays in rubrikator: anchors, local Markdown
+    link, // stays in rubrikator: anchors, local Markdown, local folders
     link_out, // leaves rubrikator: web, mail, other local files
     link_broken, // local target or anchor not found
     code,

@@ -168,6 +168,9 @@ pub const DocView = struct {
     notice: []const u8 = "",
     /// The warnings changed (`persistWarning`, the document's own warnings).
     on_warnings: lt.Callback(*DocView) = .none,
+    /// A link to a local folder was followed (`open_folder`, valid during the call).
+    on_open_folder: lt.Callback(*DocView) = .none,
+    open_folder: [:0]const u16 = &.{},
 
     const vtable: lt.core.VTable = .{
         .destroy = destroy,
@@ -442,7 +445,19 @@ pub const DocView = struct {
 
         const t0 = util.qpc();
         const dialect = self.dialect_override orelse dm.Dialect.detect(src);
-        const d = dm.parse(gpa, src, dialect) catch {
+        const FolderCheck = struct {
+            doc_path: []const u16,
+            fn isFolder(ctx: *const anyopaque, target: []const u8) bool {
+                const fc: *const @This() = @ptrCast(@alignCast(ctx));
+                var full: [util.max_path]u16 = undefined;
+                const resolved = resolveLocalFrom(fc.doc_path, .{ .target = target }, null, &full) orelse return false;
+                return util.isFolder(resolved);
+            }
+        };
+        const fc: FolderCheck = .{ .doc_path = z };
+        const d = dm.parseWith(gpa, src, dialect, .{
+            .is_folder = .{ .ctx = &fc, .isFolder = FolderCheck.isFolder },
+        }) catch {
             self.error_msg = "Could not parse the file.";
             self.base.invalidate();
             return false;
@@ -510,8 +525,24 @@ pub const DocView = struct {
         self.error_msg = null;
         self.message = message;
         self.scroll = 0;
+        self.anchor_len = 0;
         self.clearWatched();
         self.laid_w = -1;
+        self.down_link = null;
+        self.down_checkbox = null;
+        self.v.checkbox_hover = null;
+        self.hover_text = false;
+        self.closeLightbox();
+        self.matches.clearRetainingCapacity();
+        self.match_current = null;
+        self.closeFind();
+        self.undo.clear();
+        self.sel_a = 0;
+        self.sel_b = 0;
+        self.caret_x = null;
+        self.expand_hist.clear();
+        self.hideCaret();
+        self.setHoverLink(null);
         self.syncBar();
         self.base.invalidate();
         self.persist_warn_len = 0;
@@ -702,6 +733,11 @@ pub const DocView = struct {
 
     /// The absolute path of a local link target, relative to the document.
     pub fn resolveLocal(self: *const DocView, link: dm.Link, full: *[util.max_path]u16) ?[:0]const u16 {
+        return resolveLocalFrom(self.docPath(), link, self.find_by_name, full);
+    }
+
+    /// Resolves a local link target relative to `doc_path` (with optional wiki-link lookup).
+    pub fn resolveLocalFrom(doc_path: []const u16, link: dm.Link, find_by_name: ?FindByName, full: *[util.max_path]u16) ?[:0]const u16 {
         const target = link.target;
         const rel_enc = target[0 .. std.mem.indexOfAny(u8, target, "#?") orelse target.len];
         if (rel_enc.len == 0) return null;
@@ -712,8 +748,8 @@ pub const DocView = struct {
         var n: usize = 0;
         const absolute = rel.len >= 2 and rel[1] == ':';
         if (!absolute) {
-            const slash = std.mem.lastIndexOfScalar(u16, self.docPath(), '\\') orelse return null;
-            @memcpy(joined[0 .. slash + 1], self.path[0 .. slash + 1]);
+            const slash = std.mem.lastIndexOfScalar(u16, doc_path, '\\') orelse return null;
+            @memcpy(joined[0 .. slash + 1], doc_path[0 .. slash + 1]);
             n = slash + 1;
         }
         var rel16: [2048]u16 = undefined;
@@ -735,7 +771,7 @@ pub const DocView = struct {
         full[fl] = 0;
         // A wiki link that isn't next to the document: a file of that name anywhere under the
         // opened folder (like Obsidian's vault).
-        if (link.wiki and !util.exists(full[0..fl :0])) if (self.find_by_name) |f| {
+        if (link.wiki and !util.exists(full[0..fl :0])) if (find_by_name) |f| {
             const name_start = (std.mem.lastIndexOfScalar(u16, full[0..fl], '\\') orelse 0) + 1;
             var name: [512]u16 = undefined;
             const nl = @min(fl - name_start, name.len);
@@ -763,6 +799,11 @@ pub const DocView = struct {
                 .external => false,
                 .footnote => findFootnote(d, l.target) == null,
                 .anchor => l.target.len > 1 and d.findHeading(l.target[1..]) == null,
+                .folder => blk: {
+                    var full: [util.max_path]u16 = undefined;
+                    const path = self.resolveLocal(l.*, &full) orelse break :blk true;
+                    break :blk !util.isFolder(path);
+                },
                 .markdown, .file => blk: {
                     var full: [util.max_path]u16 = undefined;
                     const path = self.resolveLocal(l.*, &full) orelse break :blk true;
@@ -808,7 +849,7 @@ pub const DocView = struct {
             .anchor => true,
             .footnote => findFootnote(d, link.target) != null,
             .external => isWebScheme(link.target),
-            .markdown, .file => true,
+            .markdown, .folder, .file => true,
         };
     }
 
@@ -839,6 +880,20 @@ pub const DocView = struct {
             .external => if (isWebScheme(link.target)) {
                 var buf: [4096]u16 = undefined;
                 if (util.utf8ToUtf16z(link.target, &buf)) |u| shellOpen(u);
+            },
+            .folder => {
+                var full: [util.max_path]u16 = undefined;
+                const path = self.resolveLocal(link, &full) orelse return;
+                // Copy the #fragment before on_open_folder frees the document that owns it.
+                var frag_buf: [256]u8 = undefined;
+                const raw_frag = fragmentOf(link.target);
+                const frag_len = @min(raw_frag.len, frag_buf.len);
+                @memcpy(frag_buf[0..frag_len], raw_frag[0..frag_len]);
+                self.pushHistory();
+                self.open_folder = path;
+                defer self.open_folder = &.{};
+                self.on_open_folder.call(self);
+                if (self.doc != null and frag_len > 0) self.setAnchor(frag_buf[0..frag_len]);
             },
             .markdown, .file => {
                 var full: [util.max_path]u16 = undefined;
@@ -920,6 +975,7 @@ pub const DocView = struct {
         const note: []const u8 = if (link.broken) switch (link.kind) {
             .anchor => "  \u{2014}  heading not found",
             .footnote => "  \u{2014}  footnote not found",
+            .folder => "  \u{2014}  folder not found",
             else => "  \u{2014}  file not found",
         } else switch (link.kind) {
             .file => "  \u{2014}  opens in its default app",

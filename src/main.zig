@@ -247,6 +247,7 @@ pub const App = struct {
         self.doc.on_notice = .of(App, self, onDocNotice);
         self.doc.on_find = .of(App, self, onDocFind);
         self.doc.on_warnings = .of(App, self, onDocWarnings);
+        self.doc.on_open_folder = .of(App, self, onDocOpenFolder);
         self.warn_bar = try warnbar.Bar.create(gpa);
         self.warn_bar.ui = self.ui;
         self.warn_bar.on_jump = .of(App, self, onWarningJump);
@@ -454,25 +455,36 @@ pub const App = struct {
         self.openFile(full);
     }
 
+    /// The README or index file inside `dir`, if there is one.
+    fn findFolderDoc(dir: []const u16, buf: *[util.max_path]u16) ?[:0]const u16 {
+        for ([_][]const u16{ w.L("README.md"), w.L("readme.md"), w.L("index.md") }) |leaf| {
+            const z = files.join(dir, leaf, buf) orelse continue;
+            if (util.exists(z) and !util.isFolder(z)) return z;
+        }
+        return null;
+    }
+
     /// Opens a folder: its README or index file, if it has one.
     pub fn openFolder(self: *App, dir: []const u16) void {
-        self.setRoot(dir);
-        self.file_tree.open(dir);
-        self.syncWatches();
-        self.recentList().record(.folder, dir);
-        self.updateWelcome();
+        const clean = files.trimSlash(dir);
+        self.setRoot(clean);
         var name: [util.max_path]u16 = undefined;
-        for ([_][]const u16{ w.L("\\README.md"), w.L("\\readme.md"), w.L("\\index.md") }) |leaf| {
-            if (dir.len + leaf.len >= name.len) break;
-            @memcpy(name[0..dir.len], dir);
-            @memcpy(name[dir.len..][0..leaf.len], leaf);
-            name[dir.len + leaf.len] = 0;
-            const z = name[0 .. dir.len + leaf.len :0];
-            if (util.exists(z)) return self.openFile(z);
-        }
+        const readme = findFolderDoc(clean, &name);
+        if (readme == null) self.file_tree.clearCurrent();
+        self.file_tree.open(clean);
+        self.syncWatches();
+        self.recentList().record(.folder, clean);
+        self.updateWelcome();
+        if (readme) |z| return self.openFile(z);
         self.doc.clear("Pick a Markdown file from the folder.");
+        if (!self.sidebar_shown) self.showSidebar(true);
+        self.tabs.select(1);
         var u8buf: [1024]u8 = undefined;
-        self.setStatus("{s}", .{util.utf16ToUtf8Buf(dir, &u8buf)});
+        self.setStatus("{s}", .{util.utf16ToUtf8Buf(clean, &u8buf)});
+    }
+
+    fn onDocOpenFolder(self: *App, d: *DocView) void {
+        self.openFolder(d.open_folder);
     }
 
     pub fn openFile(self: *App, path: []const u16) void {
@@ -494,7 +506,9 @@ pub const App = struct {
         }
         self.trackContents();
         // The status bar names the document (a link may have opened another one).
-        if (d.path_len > 0 and !util.eqlPath(d.docPath(), self.shown_path[0..self.shown_len])) {
+        if (d.path_len == 0) {
+            self.shown_len = 0;
+        } else if (!util.eqlPath(d.docPath(), self.shown_path[0..self.shown_len])) {
             self.shown_len = d.path_len;
             @memcpy(self.shown_path[0..d.path_len], d.docPath());
             var u8buf: [1024]u8 = undefined;
@@ -1310,4 +1324,30 @@ test "command line" {
     try std.testing.expect(Args.parse(&.{"/?"}).help);
     try std.testing.expect(Args.parse(&.{"--bogus"}).help);
     try std.testing.expect(!Args.parse(&.{ "--software", "--gpu" }).software);
+}
+
+test "relative folder link resolution and README lookup" {
+    var full: [util.max_path]u16 = undefined;
+    const base_doc = w.L("C:\\repo\\rubrikator\\README.md");
+
+    const sibling = DocView.resolveLocalFrom(base_doc, .{ .target = "../lattice" }, null, &full).?;
+    try std.testing.expectEqualSlices(u16, w.L("C:\\repo\\lattice"), sibling);
+
+    const sub = DocView.resolveLocalFrom(base_doc, .{ .target = "docs/#section" }, null, &full).?;
+    try std.testing.expectEqualSlices(u16, w.L("C:\\repo\\rubrikator\\docs"), files.trimSlash(sub));
+
+    const parent = DocView.resolveLocalFrom(base_doc, .{ .target = ".." }, null, &full).?;
+    try std.testing.expectEqualSlices(u16, w.L("C:\\repo"), parent);
+
+    // Real workspace folders: root has README.md, docs/ has none.
+    var root_buf: [util.max_path]u16 = undefined;
+    const root_dir = util.fullPath(".", &root_buf).?;
+    var doc_buf: [util.max_path]u16 = undefined;
+    const readme = App.findFolderDoc(root_dir, &doc_buf).?;
+    try std.testing.expect(std.mem.endsWith(u16, readme, w.L("\\README.md")));
+
+    var docs_buf: [util.max_path]u16 = undefined;
+    const docs_dir = util.fullPath("docs", &docs_buf).?;
+    try std.testing.expect(util.isFolder(docs_dir));
+    try std.testing.expect(App.findFolderDoc(docs_dir, &doc_buf) == null);
 }

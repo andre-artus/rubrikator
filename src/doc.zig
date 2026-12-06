@@ -90,6 +90,7 @@ pub const Cell = struct {
 pub const LinkKind = enum {
     anchor, // #heading in this document
     markdown, // local Markdown file: opens in rubrikator
+    folder, // local folder: opens in rubrikator (Files tree + README/index)
     file, // other local file: opens in its default app
     external, // has a URL scheme: browser, mail app, ...
     footnote, // #fn-label (to the note) or #fnref-label (back to the reference)
@@ -170,9 +171,19 @@ pub fn classifyLink(target: []const u8, wiki: bool) LinkKind {
     if (target.len == 0 or target[0] == '#') return .anchor;
     if (schemeOf(target) != null) return .external;
     const path = target[0 .. std.mem.indexOfAny(u8, target, "#?") orelse target.len];
+    if (!wiki and path.len > 0 and (path[path.len - 1] == '/' or path[path.len - 1] == '\\' or isDotDir(path))) return .folder;
     const ext = extOf(path);
     if (ext.len == 0) return if (wiki) .markdown else .file;
     return if (isMarkdownExt(ext)) .markdown else .file;
+}
+
+fn isDotDir(path: []const u8) bool {
+    return std.mem.eql(u8, path, ".") or
+        std.mem.eql(u8, path, "..") or
+        std.mem.endsWith(u8, path, "/.") or
+        std.mem.endsWith(u8, path, "/..") or
+        std.mem.endsWith(u8, path, "\\.") or
+        std.mem.endsWith(u8, path, "\\..");
 }
 
 /// "https" from "https://...", null for relative paths and drive letters ("C:\...").
@@ -1321,7 +1332,22 @@ pub fn slugify(text: []const u16, buf: []u8) []const u8 {
 
 // ---------------------------------------------------------------- parsing
 
+/// Optional filesystem check so local folder links without a trailing slash (like
+/// `../lattice`) are classified as `.folder` during parsing (avoiding the external `↗` arrow).
+pub const LinkFolderCheck = struct {
+    ctx: *const anyopaque,
+    isFolder: *const fn (ctx: *const anyopaque, target: []const u8) bool,
+};
+
+pub const ParseOptions = struct {
+    is_folder: ?LinkFolderCheck = null,
+};
+
 pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
+    return parseWith(gpa, source, dialect, .{});
+}
+
+pub fn parseWith(gpa: Allocator, source: []const u8, dialect: Dialect, opts: ParseOptions) !*Doc {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const doc = try arena.allocator().create(Doc);
@@ -1334,7 +1360,7 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     var diag = vellum.Diagnostics.init(gpa);
     defer diag.deinit();
 
-    var b: Builder = .{ .doc = doc, .gpa = doc.arena.allocator() };
+    var b: Builder = .{ .doc = doc, .gpa = doc.arena.allocator(), .is_folder = opts.is_folder };
     try vellum.parse(gpa, source, .{
         .extensions = dialect.extensions(),
         .diagnostics = &diag,
@@ -1766,6 +1792,7 @@ const Open = struct {
 const Builder = struct {
     doc: *Doc,
     gpa: Allocator,
+    is_folder: ?LinkFolderCheck = null,
 
     quote: u8 = 0,
     lists: [32]List = undefined,
@@ -2236,11 +2263,17 @@ const Builder = struct {
         if (b.nlink < b.link_stack.len) b.link_stack[b.nlink] = b.link;
         b.nlink +|= 1;
         b.link = @intCast(b.doc.links.items.len);
+        var kind = classifyLink(target, wiki);
+        if (!wiki and (kind == .file or kind == .markdown)) {
+            if (b.is_folder) |check| if (check.isFolder(check.ctx, target)) {
+                kind = .folder;
+            };
+        }
         try b.doc.links.append(b.gpa, .{
             .target = try b.gpa.dupe(u8, target),
             .wiki = wiki,
             .autolink = autolink,
-            .kind = classifyLink(target, wiki),
+            .kind = kind,
         });
     }
     fn popLink(b: *Builder) void {
@@ -2876,6 +2909,33 @@ test "link classification" {
     try std.testing.expectEqual(LinkKind.external, classifyLink("https://example.com/a.md", false));
     try std.testing.expectEqual(LinkKind.external, classifyLink("mailto:me@example.com", false));
     try std.testing.expectEqual(LinkKind.file, classifyLink("C:\\docs\\x.pdf", false));
+    try std.testing.expectEqual(LinkKind.folder, classifyLink("docs/", false));
+    try std.testing.expectEqual(LinkKind.folder, classifyLink("../lattice/#build", false));
+    try std.testing.expectEqual(LinkKind.folder, classifyLink("C:\\notes\\", false));
+    try std.testing.expectEqual(LinkKind.folder, classifyLink(".", false));
+    try std.testing.expectEqual(LinkKind.folder, classifyLink("..", false));
+    try std.testing.expectEqual(LinkKind.folder, classifyLink("../..", false));
+    try std.testing.expect(!LinkKind.folder.leaves());
+}
+
+test "folder links stay in rubrikator and get no trailing arrow" {
+    const Checker = struct {
+        fn isFolder(_: *const anyopaque, target: []const u8) bool {
+            return std.mem.eql(u8, target, "../lattice");
+        }
+    };
+    var dummy: u8 = 0;
+    const d = try parseWith(std.testing.allocator, "[lattice](../lattice) [docs](docs/) [license](LICENSE)\n", .github, .{
+        .is_folder = .{ .ctx = &dummy, .isFolder = Checker.isFolder },
+    });
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 3), d.links.items.len);
+    try std.testing.expectEqual(LinkKind.folder, d.links.items[0].kind);
+    try std.testing.expectEqual(LinkKind.folder, d.links.items[1].kind);
+    try std.testing.expectEqual(LinkKind.file, d.links.items[2].kind);
+    // Only LICENSE leaves rubrikator and gets the external-link arrow.
+    const t = d.slice(d.blocks.items[0].text);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u16, t, &.{0x2197}));
 }
 
 test "links that leave rubrikator get a trailing arrow, bare URLs don't" {
