@@ -14,18 +14,29 @@ Highlights:
 - Session state is remembered between runs: expanded folders, window placement, zoom, sidebar tab and width, recent folders/files and theme.
 
 Design principles (source first, warnings, installed fonts, project styling): [docs/principles.md](docs/principles.md).
+Showcase: [geometry-textbook](https://github.com/andre-artus/geometry-textbook/) — a multi-chapter Markdown textbook featuring LaTeX math, SVG diagrams, callouts and project styling.
 
-## Build
+## Building
+
+Prerequisites:
+- [Zig 0.17.1](https://ziglang.org/download/) on Windows 10+
+- Sibling repositories cloned next to `rubrikator` (pure-Zig relative path dependencies in `build.zig.zon`):
+  - [lattice](https://github.com/andre-artus/lattice) (`../lattice`)
+  - [vellum](https://github.com/andre-artus/vellum) (`../vellum`)
+  - [qwire](https://github.com/andre-artus/qwire) (`../qwire`)
 
 ```powershell
+git clone https://github.com/andre-artus/lattice.git
+git clone https://github.com/andre-artus/vellum.git
+git clone https://github.com/andre-artus/qwire.git
+git clone https://github.com/andre-artus/rubrikator.git
+cd rubrikator
+
 zig build                                  # zig-out\bin\rubrikator.exe (debug)
 zig build --release -p zig-out-release     # ReleaseSafe: the build to register with Explorer
 zig build test                             # renderer, trees, filters, search, settings and more
 zig build run -- samples\handbook.md
 ```
-
-Requires Zig 0.17.1. Depends on the sibling packages `lattice` (`../lattice`), `vellum` (`../vellum`) and `qwire`
-(`../qwire`), all pure Zig and all `build.zig.zon` path dependencies.
 
 ## Use
 
@@ -86,7 +97,7 @@ are grouped by file with one-line snippets, and Enter or a click jumps to the ex
 containing folder. Supports relative links to Markdown files and local folders (opening the folder's `README.md`
 or `index.md`, or showing the folder in the Files tree when neither exists), images, LaTeX math, callouts,
 footnotes, wide blocks, task checkboxes, the SVG lightbox, warnings, and project styling (`rubrikator.css` and
-`macros.tex`). See `samples\project` for a styled project.
+`macros.tex`). See `samples\project` for a styled project, or [geometry-textbook](https://github.com/andre-artus/geometry-textbook/) for a full-length showcase.
 
 **Remembered** in `HKCU\Software\rubrikator`:
 - the sidebar, its tab and its width
