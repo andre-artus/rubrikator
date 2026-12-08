@@ -21,6 +21,11 @@ Using macros defined only in `macros.tex` (with zero YAML front matter in this f
   $$\hat{\vecb{x}} = \argmin_{\vecb{x} \in \R^n} \norm{A\vecb{x} - \vecb{b}}^2, \qquad \Tr(A^\top A) = \sum_{i,j} A_{ij}^2, \qquad \rank(A) \le n$$
 - Derivatives with optional order argument (`\dv[2]{f}{x}` and `\pdv{u}{t}`):
   $$\pdv{u}{t} = \alpha \dv[2]{u}{x}$$
+- Quadrant disambiguated variant of $\tan^{-1}$. The angle is measured in radians and lies in $(-\pi,\pi]$. No package dependencies.
+
+$$
+  \atanTwo{y}{x} = \atanTwoCases{y}{x}
+$$  
 
 > Edit `rubrikator.css` or `macros.tex` while this page is open — `rubrikator` watches both files and reloads automatically.
 

@@ -20,6 +20,31 @@
 \newcommand{\dv}[3][]{\frac{d^{#1} #2}{d #3^{#1}}}
 \newcommand{\pdv}[2]{\frac{\partial #1}{\partial #2}}
 
+% Both macros take y first and x second.
+\newcommand{\atanTwo}[2]{%
+  \mathop{\mathrm{atan2}}\nolimits\!\left(#1,#2\right)%
+}
+
+\newcommand{\atanTwoCases}[2]{%
+  \left\{
+  \begin{array}{@{}l@{\quad}l@{}}
+    \displaystyle \tan^{-1}\!\left(\frac{#1}{#2}\right)
+      & #2 > 0, \\[6pt]
+    \displaystyle \tan^{-1}\!\left(\frac{#1}{#2}\right) + \pi
+      & #2 < 0,\quad #1 \geq 0, \\[6pt]
+    \displaystyle \tan^{-1}\!\left(\frac{#1}{#2}\right) - \pi
+      & #2 < 0,\quad #1 < 0, \\[6pt]
+    \pi/2
+      & #2 = 0,\quad #1 > 0, \\[3pt]
+    -\pi/2
+      & #2 = 0,\quad #1 < 0, \\[3pt]
+    \mathrm{undefined}
+      & #2 = 0,\quad #1 = 0.
+  \end{array}
+  \right.%
+}
+
+
 % Operators
 \DeclareMathOperator{\Tr}{Tr}
 \DeclareMathOperator{\rank}{rank}
