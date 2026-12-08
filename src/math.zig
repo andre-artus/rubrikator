@@ -954,6 +954,29 @@ test "qwire math typesets, collects diagnostics, recolours default fg, and draws
         setDocumentConfig(null, &.{}, &.{});
     }
 
+    // `\let\origboxed\boxed` + `\renewcommand{\boxed}` and geometry helpers expand with zero warnings.
+    {
+        @setEvalBranchQuota(10000);
+        const sol_macros =
+            "\\let\\origboxed\\boxed\n" ++
+            "\\renewcommand{\\boxed}[1]{\\textcolor[HTML]{1F8A62}{\\origboxed{#1}}}\n" ++
+            "\\newcommand{\\ans}[1]{\\boxed{#1}}\n" ++
+            "\\newcommand{\\seg}[1]{\\overline{#1}}\n" ++
+            "\\newcommand{\\mang}[1]{m\\angle #1}\n" ++
+            "\\newcommand{\\tri}[1]{\\triangle #1}\n" ++
+            "\\newcommand{\\degval}[1]{#1^\\circ}\n" ++
+            "\\newcommand{\\unit}[1]{\\,\\text{#1}}\n" ++
+            "\\newcommand{\\reason}[1]{\\quad\\textcolor[HTML]{45665A}{{\\small\\text{(#1)}}}}\n";
+        setDocumentConfig(null, &.{.{ .name = "macros.tex", .bytes = sol_macros }}, &.{});
+        beginBuild();
+        const f_box = get(w.L("\\boxed{x = 75} + \\ans{\\degval{90}} + \\mang{ABC} + \\seg{AB} = 5\\unit{cm}\\reason{linear pair}"), 17.6, false) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(f_box.width > 10);
+        wlist.clear();
+        collectWarnings(null, &wlist);
+        try std.testing.expectEqual(@as(usize, 0), wlist.items.items.len);
+        setDocumentConfig(null, &.{}, &.{});
+    }
+
     beginBuild();
     endBuild();
     if (ctx) |*c| {

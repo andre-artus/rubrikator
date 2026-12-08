@@ -1168,7 +1168,8 @@ pub const View = struct {
         const base = rt.getTransform();
         rt.setTransform(d2d.Matrix3x2F.mul(.translation(x_off, -scroll), base));
         defer rt.setTransform(base);
-        math.beginPaint(rt, res.scratch.?, res.palette.get(.text));
+        // Honor explicit CSS `math { color: ... }`; otherwise match the enclosing text ink.
+        math.beginPaint(rt, res.scratch.?, res.palette.get(if (res.style.has_math_color) .math else .text));
         defer math.endPaint();
         imgs.beginPaint(rt, hl.dpi);
         defer imgs.endPaint();
@@ -1218,7 +1219,8 @@ pub const View = struct {
 
             const quoted = b.quote > @intFromBool(cq != 0); // quote levels other than a callout box
             const fg: Ink = if (quoted) .muted else if (b.kind == .heading) .heading else .text;
-            math.paint_ctx.?.fg = res.palette.get(fg); // inline formulas take the block's text colour
+            const math_fg: Ink = if (res.style.has_math_color) .math else fg;
+            math.paint_ctx.?.fg = res.palette.get(math_fg);
             switch (b.kind) {
                 .hr => rt.fillRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + 2 }, res.brush(.rule)),
                 .math => if (it.formula) |f| {
@@ -1228,7 +1230,7 @@ pub const View = struct {
                     // A display formula highlights as a whole.
                     const ink = wholeHighlight(b.text, hl);
                     if (ink) |k| rt.fillRoundedRect(.{ .left = fx - 4, .top = it.fy - 2, .right = fx + f.width + 4, .bottom = it.fy + f.height() + 2 }, 3, res.brush(k));
-                    math.draw(f, rt, d2d.Matrix3x2F.mul(.translation(fx, it.fy), rt.getTransform()), res.scratch.?, res.palette.get(fg));
+                    math.draw(f, rt, d2d.Matrix3x2F.mul(.translation(fx, it.fy), rt.getTransform()), res.scratch.?, res.palette.get(math_fg));
                     if (hl.caret) |cpos| if (cpos >= b.text.start and cpos <= b.text.start + b.text.len) {
                         const cx = fx + (if (cpos > b.text.start) f.width else 0);
                         drawCaretBar(rt, res.brush(fg), cx, it.fy, f.height(), hl.dpi);

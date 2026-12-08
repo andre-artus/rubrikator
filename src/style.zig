@@ -49,6 +49,9 @@ pub const Computed = struct {
     max_width: f32 = theme.max_width,
     heading_scale: [6]f32 = theme.heading_scale,
     heading_weight: [6]u32 = @splat(d2d.FONT_WEIGHT_SEMIBOLD),
+    /// True when a loaded stylesheet explicitly set `math { color: ... }`; when false,
+    /// math formulas inherit the enclosing block's foreground colour rather than `palette.math`.
+    has_math_color: bool = false,
     /// `:root` custom properties forwarded to SVG diagrams as host variables.
     svg_vars: []const SvgVar = &.{},
 };
@@ -279,7 +282,10 @@ pub const DocumentStyle = struct {
                 El.code, El.pre => self.computed.palette.set(.code, c),
                 El.blockquote => self.computed.palette.set(.muted, c),
                 El.hr => self.computed.palette.set(.rule, c),
-                El.math => self.computed.palette.set(.math, c),
+                El.math => {
+                    self.computed.palette.set(.math, c);
+                    self.computed.has_math_color = true;
+                },
                 else => {},
             }
         } else if (std.mem.eql(u8, name, "background-color") or std.mem.eql(u8, name, "background")) {
@@ -638,4 +644,14 @@ test "samples/project/rubrikator.css and extra.css evaluate cleanly in light and
     ds.setDark(true);
     try std.testing.expectEqual(@as(usize, 0), ds.diags.items.len);
     try std.testing.expect(ds.computed.svg_vars.len >= 3);
+    try std.testing.expect(!ds.computed.has_math_color);
+
+    // Explicit `math { color: light-dark(...) }` sets `has_math_color` and updates per theme.
+    ds.load(&.{.{ .name = "solutions.css", .bytes = "math { color: light-dark(#145c43, #7ce0b6); }" }}, &.{}, false);
+    try std.testing.expectEqual(@as(usize, 0), ds.diags.items.len);
+    try std.testing.expect(ds.computed.has_math_color);
+    try std.testing.expectApproxEqAbs(@as(f32, 0x14) / 255.0, ds.computed.palette.get(.math).r, 0.01);
+    ds.setDark(true);
+    try std.testing.expect(ds.computed.has_math_color);
+    try std.testing.expectApproxEqAbs(@as(f32, 0x7c) / 255.0, ds.computed.palette.get(.math).r, 0.01);
 }
