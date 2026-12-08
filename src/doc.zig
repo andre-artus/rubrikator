@@ -244,12 +244,28 @@ pub const Dialect = enum {
     }
 };
 
+/// 1-based line and column in the originating Markdown source (0 = unknown).
+pub const SrcPos = struct {
+    line: u32 = 0,
+    column: u32 = 0,
+};
+
+/// Maps a math block or inline math run (`[text_start, text_start + text_len)` in `Doc.text`)
+/// to the 1-based Markdown `(line, column)` of each line in its raw LaTeX text.
+pub const MathOrigin = struct {
+    text_start: u32,
+    text_len: u32,
+    lines: Span,
+};
+
 /// Selected YAML front-matter keys (Pandoc conventions; unknown keys are ignored).
 pub const FrontMatter = struct {
     math_font: ?[]const u8 = null,
     css: []const []const u8 = &.{},
     macros: []const []const u8 = &.{},
     header_includes: []const u8 = "",
+    /// 1-based Markdown source line for each `\n`-separated line in `header_includes`.
+    header_includes_lines: []const u32 = &.{},
 };
 
 /// Diagnostic produced by `vellum` during Markdown parsing (e.g. unclosed front matter,
@@ -258,6 +274,7 @@ pub const MarkdownDiag = struct {
     line: u32,
     column: u32,
     message: []const u8,
+    block: ?u32 = null,
 };
 
 pub const Doc = struct {
@@ -273,6 +290,8 @@ pub const Doc = struct {
     callouts: std.ArrayList(Callout) = .empty,
     footnotes: std.ArrayList(Footnote) = .empty, // in number order (1, 2, ...)
     diagnostics: std.ArrayList(MarkdownDiag) = .empty,
+    math_origins: std.ArrayList(MathOrigin) = .empty,
+    math_lines: std.ArrayList(SrcPos) = .empty,
     anchors: std.StringHashMapUnmanaged(u32) = .empty, // heading slug -> block (see findHeading)
 
     pub fn deinit(self: *Doc) void {
@@ -290,6 +309,25 @@ pub const Doc = struct {
     }
     pub fn imagesOf(self: *const Doc, s: Span) []const Image {
         return self.images.items[s.start..][0..s.len];
+    }
+    /// Returns the 1-based Markdown `(line, column)` for each line of the math block or
+    /// inline math run covering `text_start` in `Doc.text`, or an empty slice if unknown.
+    pub fn mathOriginAt(self: *const Doc, text_start: u32) []const SrcPos {
+        const items = self.math_origins.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const m = items[mid];
+            if (text_start < m.text_start) {
+                hi = mid;
+            } else if (text_start >= m.text_start + m.text_len) {
+                lo = mid + 1;
+            } else {
+                return self.math_lines.items[m.lines.start..][0..m.lines.len];
+            }
+        }
+        return &.{};
     }
 
     // --- text ranges (selection, copy, find). Positions are indexes into `text`; only text
@@ -1360,17 +1398,45 @@ pub fn parseWith(gpa: Allocator, source: []const u8, dialect: Dialect, opts: Par
     var diag = vellum.Diagnostics.init(gpa);
     defer diag.deinit();
 
-    var b: Builder = .{ .doc = doc, .gpa = doc.arena.allocator(), .is_folder = opts.is_folder };
+    // Precompute 1-based line start offsets (LF / CRLF / lone CR, matching vellum.lineCol)
+    // so embedded LaTeX formulas and front-matter `header-includes` map back to exact .md lines.
+    var line_starts: std.ArrayList(u32) = .empty;
+    defer line_starts.deinit(gpa);
+    try line_starts.append(gpa, 0);
+    {
+        var i: usize = 0;
+        while (i < source.len) {
+            if (source[i] == '\n') {
+                i += 1;
+                try line_starts.append(gpa, @intCast(i));
+            } else if (source[i] == '\r') {
+                i += if (i + 1 < source.len and source[i + 1] == '\n') 2 else 1;
+                try line_starts.append(gpa, @intCast(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    var b: Builder = .{
+        .doc = doc,
+        .gpa = doc.arena.allocator(),
+        .source = source,
+        .line_starts = line_starts.items,
+        .is_folder = opts.is_folder,
+    };
     try vellum.parse(gpa, source, .{
         .extensions = dialect.extensions(),
         .diagnostics = &diag,
     }, &b);
 
     for (diag.items.items) |d| {
+        const blk: ?u32 = if (doc.blockAtSourceOffset(d.span.start)) |bi| @intCast(bi) else null;
         try doc.diagnostics.append(doc.arena.allocator(), .{
             .line = d.line,
             .column = d.column,
             .message = try doc.arena.allocator().dupe(u8, d.message),
+            .block = blk,
         });
     }
 
@@ -1673,11 +1739,20 @@ fn parseYamlStringList(a: Allocator, val: []const u8, lines: []const []const u8,
     }
 }
 
-fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
+fn appendHeaderLine(a: Allocator, buf: *std.ArrayList(u8), line_nums: *std.ArrayList(u32), text: []const u8, md_line: u32) !void {
+    if (buf.items.len > 0) try buf.append(a, '\n');
+    try buf.appendSlice(a, text);
+    try line_nums.append(a, md_line);
+    // If a quoted scalar decoded embedded '\n' characters, keep `line_nums` 1:1 with lines in `buf`.
+    for (text) |c| if (c == '\n') try line_nums.append(a, md_line);
+}
+
+fn parseYamlFrontMatter(a: Allocator, yaml: []const u8, body_start_line: u32) !FrontMatter {
     var meta: FrontMatter = .{};
     var css_list: std.ArrayList([]const u8) = .empty;
     var macros_list: std.ArrayList([]const u8) = .empty;
     var header_buf: std.ArrayList(u8) = .empty;
+    var header_lines: std.ArrayList(u32) = .empty;
 
     var lines: std.ArrayList([]const u8) = .empty;
     var p: usize = 0;
@@ -1689,6 +1764,7 @@ fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
 
     var i: usize = 0;
     while (i < lines.items.len) {
+        const key_line = i;
         const raw = lines.items[i];
         const trimmed = std.mem.trim(u8, raw, " \t");
         if (trimmed.len == 0 or trimmed[0] == '#' or lineIndent(raw) != 0) {
@@ -1717,23 +1793,21 @@ fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
                 while (i < lines.items.len) : (i += 1) {
                     const sub = lines.items[i];
                     const st = std.mem.trim(u8, sub, " \t");
+                    const md_line = body_start_line + @as(u32, @intCast(i));
                     if (st.len == 0) {
-                        if (header_buf.items.len > 0) try header_buf.append(a, '\n');
+                        if (header_buf.items.len > 0) try appendHeaderLine(a, &header_buf, &header_lines, "", md_line);
                         continue;
                     }
                     const ind = lineIndent(sub);
                     if (ind == 0) break;
                     if (base_indent == null) base_indent = ind;
                     const cut = @min(base_indent.?, ind);
-                    if (header_buf.items.len > 0 and header_buf.items[header_buf.items.len - 1] != '\n')
-                        try header_buf.append(a, '\n');
-                    try header_buf.appendSlice(a, sub[cut..]);
+                    try appendHeaderLine(a, &header_buf, &header_lines, sub[cut..], md_line);
                 }
             } else if (val.len > 0) {
                 const v = try unquoteYaml(a, val);
                 if (v.len > 0) {
-                    if (header_buf.items.len > 0) try header_buf.append(a, '\n');
-                    try header_buf.appendSlice(a, v);
+                    try appendHeaderLine(a, &header_buf, &header_lines, v, body_start_line + @as(u32, @intCast(key_line)));
                 }
             } else {
                 // Block sequence (`- \newcommand{...}` or `- | ...`)
@@ -1745,8 +1819,7 @@ fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
                     if (std.mem.startsWith(u8, st, "- ")) {
                         const v = try unquoteYaml(a, st[2..]);
                         if (v.len > 0) {
-                            if (header_buf.items.len > 0) try header_buf.append(a, '\n');
-                            try header_buf.appendSlice(a, v);
+                            try appendHeaderLine(a, &header_buf, &header_lines, v, body_start_line + @as(u32, @intCast(i)));
                         }
                     } else break;
                 }
@@ -1756,7 +1829,10 @@ fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
 
     if (css_list.items.len > 0) meta.css = try css_list.toOwnedSlice(a);
     if (macros_list.items.len > 0) meta.macros = try macros_list.toOwnedSlice(a);
-    if (header_buf.items.len > 0) meta.header_includes = try header_buf.toOwnedSlice(a);
+    if (header_buf.items.len > 0) {
+        meta.header_includes = try header_buf.toOwnedSlice(a);
+        meta.header_includes_lines = try header_lines.toOwnedSlice(a);
+    }
     return meta;
 }
 
@@ -1776,6 +1852,9 @@ const Open = struct {
     img_only: bool = true, // nothing but images (and whitespace) so far
     src_start: u32 = 0,
     src_end: u32 = 0,
+    math_lines_start: u32 = 0,
+    math_lines_end: u32 = 0,
+    math_at_line_start: bool = true,
 
     fn extendSource(o: *Open, sp: vellum.SourceSpan) void {
         if (sp.end == 0 and sp.start == 0) return;
@@ -1792,6 +1871,8 @@ const Open = struct {
 const Builder = struct {
     doc: *Doc,
     gpa: Allocator,
+    source: []const u8 = "",
+    line_starts: []const u32 = &.{},
     is_folder: ?LinkFolderCheck = null,
 
     quote: u8 = 0,
@@ -1844,9 +1925,61 @@ const Builder = struct {
     nlink: u8 = 0,
     cur_img: u32 = no_link,
     split_display: bool = false,
+    math_new_run: bool = false,
+    inline_math_span: vellum.SourceSpan = .{},
+    inline_math_delim: u32 = 0,
 
     // HTML tag stripping state
     in_tag: bool = false,
+
+    /// Converts a UTF-8 byte offset in `b.source` to a 1-based `(line, column)` position.
+    fn posAt(b: *const Builder, byte_offset: u32) SrcPos {
+        const starts = b.line_starts;
+        if (starts.len == 0) return .{};
+        const off: u32 = @min(byte_offset, @as(u32, @intCast(b.source.len)));
+        var lo: usize = 0;
+        var hi: usize = starts.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (starts[mid] <= off) lo = mid else hi = mid;
+        }
+        return .{ .line = @intCast(lo + 1), .column = off - starts[lo] + 1 };
+    }
+
+    /// Records the 1-based Markdown `(line, column)` of each line inside `b.source[start..end]`.
+    fn recordSourceLines(b: *Builder, start_off: u32, end_off: u32) !Span {
+        const first_idx: u32 = @intCast(b.doc.math_lines.items.len);
+        const s_len: u32 = @intCast(b.source.len);
+        const s0 = @min(start_off, s_len);
+        const s1 = @min(@max(end_off, s0), s_len);
+        try b.doc.math_lines.append(b.gpa, b.posAt(s0));
+        var p: usize = s0;
+        while (p < s1) {
+            if (b.source[p] == '\n') {
+                p += 1;
+            } else if (b.source[p] == '\r') {
+                p += if (p + 1 < s1 and b.source[p + 1] == '\n') 2 else 1;
+            } else {
+                p += 1;
+                continue;
+            }
+            // Strip blockquote `>` prefixes on wrapped continuation lines inside blockquotes.
+            var cont = p;
+            var q: u8 = 0;
+            while (q < b.quote and cont < s1) : (q += 1) {
+                var k = cont;
+                var sp: u8 = 0;
+                while (k < s1 and b.source[k] == ' ' and sp < 3) : (sp += 1) k += 1;
+                if (k < s1 and b.source[k] == '>') {
+                    k += 1;
+                    if (k < s1 and (b.source[k] == ' ' or b.source[k] == '\t')) k += 1;
+                    cont = k;
+                } else break;
+            }
+            try b.doc.math_lines.append(b.gpa, b.posAt(@intCast(cont)));
+        }
+        return .{ .start = first_idx, .len = @as(u32, @intCast(b.doc.math_lines.items.len)) - first_idx };
+    }
 
     fn style(b: *const Builder) Style {
         return .{
@@ -1903,7 +2036,9 @@ const Builder = struct {
             .document, .table_head, .table_body => {},
             .front_matter => |fm| {
                 if (fm.kind == .yaml) {
-                    b.doc.meta = try parseYamlFrontMatter(b.gpa, fm.raw);
+                    // `fm.raw` begins on the line immediately after the opening `---` fence.
+                    const body_line = b.posAt(span.start).line + 1;
+                    b.doc.meta = try parseYamlFrontMatter(b.gpa, fm.raw, body_line);
                 }
             },
             .block_quote => {
@@ -2169,6 +2304,7 @@ const Builder = struct {
     fn begin(b: *Builder, kind: Kind, level: u8, span: vellum.SourceSpan) !void {
         const sep = b.textLen();
         if (sep > 0) try b.doc.text.append(b.gpa, 0);
+        const ml_start: u32 = @intCast(b.doc.math_lines.items.len);
         b.open = .{
             .kind = kind,
             .level = level,
@@ -2178,6 +2314,9 @@ const Builder = struct {
             .img_start = @intCast(b.doc.images.items.len),
             .src_start = span.start,
             .src_end = span.end,
+            .math_lines_start = ml_start,
+            .math_lines_end = ml_start,
+            .math_at_line_start = true,
         };
         b.run_floor = b.open.?.run_start;
     }
@@ -2254,6 +2393,13 @@ const Builder = struct {
         blk.src_end = o.src_end;
         blk.text = .{ .start = text_start, .len = end - text_start };
         blk.runs = .{ .start = o.run_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - o.run_start };
+        if (o.kind == .math and o.math_lines_end > o.math_lines_start) {
+            try b.doc.math_origins.append(b.gpa, .{
+                .text_start = text_start,
+                .text_len = end - text_start,
+                .lines = .{ .start = o.math_lines_start, .len = o.math_lines_end - o.math_lines_start },
+            });
+        }
         try b.doc.blocks.append(b.gpa, blk);
     }
 
@@ -2288,7 +2434,12 @@ const Builder = struct {
             .strong => b.bold += 1,
             .code => b.code += 1,
             .strikethrough => b.strike += 1,
-            .math_inline => b.math += 1,
+            .math_inline => {
+                b.math += 1;
+                b.math_new_run = true;
+                b.inline_math_span = src_span;
+                b.inline_math_delim = 1;
+            },
             .math_display => {
                 // Like Pandoc/GitHub: $$...$$ is a display formula on its own line, even when
                 // it shares a paragraph with text. Split the paragraph around it.
@@ -2299,6 +2450,9 @@ const Builder = struct {
                 };
                 b.math += 1;
                 b.display += 1;
+                b.math_new_run = true;
+                b.inline_math_span = src_span;
+                b.inline_math_delim = 2;
             },
             .link => |l| try b.pushLink(l.href, false, l.autolink),
             .wikilink => |wl| try b.pushLink(wl.target, true, false),
@@ -2399,7 +2553,24 @@ const Builder = struct {
             try b.begin(.paragraph, 0, span);
             b.open.?.implicit = true;
         }
-        if (b.open) |*o| o.extendSource(span);
+        if (b.open) |*o| {
+            o.extendSource(span);
+            // Record exact Markdown (line, col) for each verbatim line of block math
+            // ($$...$$ blocks, ```math fences, \begin{align}...\end{align}).
+            if (o.kind == .math and !b.split_display) {
+                if (o.math_at_line_start) {
+                    var pos = b.posAt(span.start);
+                    // Synthetic prefix spaces from tab expansion precede `span.start`.
+                    if (span.start == span.end and s.len > 0 and s[0] == ' ') {
+                        pos.column = @max(1, pos.column -| @as(u32, @intCast(s.len)));
+                    }
+                    try b.doc.math_lines.append(b.gpa, pos);
+                    o.math_lines_end = @intCast(b.doc.math_lines.items.len);
+                    o.math_at_line_start = false;
+                }
+                if (s.len > 0 and s[s.len - 1] == '\n') o.math_at_line_start = true;
+            }
+        }
         if (b.in_cell and span.end > 0) {
             if (b.cell_src_start == 0 and b.cell_src_end == 0) {
                 b.cell_src_start = span.start;
@@ -2411,7 +2582,22 @@ const Builder = struct {
         }
         const in_code_block = if (b.open) |o| o.kind == .code or o.kind == .math or o.kind == .raw else false;
         switch (kind) {
-            .normal, .code, .math, .entity => try b.appendStyled(s),
+            .normal, .code, .entity => try b.appendStyled(s),
+            .math => {
+                const start = b.textLen();
+                try b.appendStyled(s);
+                if (b.math > 0 and b.inline_math_span.end > b.inline_math_span.start + 2 * b.inline_math_delim) {
+                    const c_start = b.inline_math_span.start + b.inline_math_delim;
+                    const c_end = b.inline_math_span.end - b.inline_math_delim;
+                    const lines = try b.recordSourceLines(c_start, c_end);
+                    try b.doc.math_origins.append(b.gpa, .{
+                        .text_start = start,
+                        .text_len = b.textLen() - start,
+                        .lines = lines,
+                    });
+                    b.inline_math_span = .{};
+                }
+            },
             .hard_break => try b.appendUnits(&.{if (in_code_block) '\n' else 0x2028}),
             .soft_break => try b.appendUnits(&.{' '}),
             .html => if (b.open != null and b.open.?.html) try b.appendHtmlBlock(s) else try b.appendInlineHtml(s),
@@ -2443,7 +2629,9 @@ const Builder = struct {
         };
         const st = b.style();
         const runs = &b.doc.runs;
-        if (runs.items.len > b.run_floor) {
+        const merge_ok = !(st.math and b.math_new_run);
+        b.math_new_run = false;
+        if (merge_ok and runs.items.len > b.run_floor) {
             const last = &runs.items[runs.items.len - 1];
             if (last.style.eql(st) and last.link == b.link and last.start + last.len == start) {
                 last.len += len;
@@ -3771,4 +3959,72 @@ test "empty top-left table cell at document start separates cleanly from cell 1"
     // Stepping right from offset 0 advances into cell 1 rather than staying trapped at 0.
     const next = d.stepRight(cells[0].text.start);
     try std.testing.expectEqual(cells[1].text.start, next);
+}
+
+test "math source origins, header-includes line map, and markdown diagnostic block jump" {
+    const gpa = std.testing.allocator;
+    const src =
+        "---\n" ++ // line 1
+        "title: Demo\n" ++ // line 2
+        "header-includes: |\n" ++ // line 3
+        "  \\newcommand{\\A}{a}\n" ++ // line 4
+        "  \\newcommand{\\B}{b}\n" ++ // line 5
+        "---\n" ++ // line 6
+        "\n" ++ // line 7
+        "Inline $\\frac{1}{$` and $a}b$ with [^missing].\n" ++ // line 8
+        "\n" ++ // line 9
+        "$$\\frac{1}{2}}$$\n" ++ // line 10
+        "\n" ++ // line 11
+        "> ```math\n" ++ // line 12
+        "> a + b\n" ++ // line 13
+        "> \\frac{1}{\n" ++ // line 14
+        "> ```\n"; // line 15
+    const d = try parse(gpa, src, .github);
+    defer d.deinit();
+
+    // Front-matter header-includes lines map to exact Markdown line numbers (4 and 5).
+    try std.testing.expectEqual(@as(usize, 2), d.meta.header_includes_lines.len);
+    try std.testing.expectEqual(@as(u32, 4), d.meta.header_includes_lines[0]);
+    try std.testing.expectEqual(@as(u32, 5), d.meta.header_includes_lines[1]);
+
+    // Undefined footnote diagnostic records line 8 and points to block 0 so Go to works.
+    try std.testing.expectEqual(@as(usize, 1), d.diagnostics.items.len);
+    try std.testing.expectEqual(@as(u32, 8), d.diagnostics.items[0].line);
+    try std.testing.expectEqual(@as(?u32, 0), d.diagnostics.items[0].block);
+
+    // Inline math runs on line 8 record exact content start columns (after '$').
+    const p0_runs = d.runsOf(d.blocks.items[0].runs);
+    var math_runs: [2]Run = undefined;
+    var mr_n: usize = 0;
+    for (p0_runs) |r| if (r.style.math) {
+        math_runs[mr_n] = r;
+        mr_n += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), mr_n);
+    const o0 = d.mathOriginAt(math_runs[0].start);
+    try std.testing.expectEqual(@as(usize, 1), o0.len);
+    try std.testing.expectEqual(@as(u32, 8), o0[0].line);
+    try std.testing.expectEqual(@as(u32, 9), o0[0].column); // "Inline $" = 8 chars -> '\' at col 9
+    const o1 = d.mathOriginAt(math_runs[1].start);
+    try std.testing.expectEqual(@as(usize, 1), o1.len);
+    try std.testing.expectEqual(@as(u32, 8), o1[0].line);
+    try std.testing.expectEqual(@as(u32, 26), o1[0].column); // "Inline $\frac{1}{$` and $" = 25 chars -> 'a' at col 26
+
+    // Split display math on line 10 records col 3 (after "$$").
+    const b1 = d.blocks.items[1];
+    try std.testing.expectEqual(Kind.math, b1.kind);
+    const o_disp = d.mathOriginAt(b1.text.start);
+    try std.testing.expectEqual(@as(usize, 1), o_disp.len);
+    try std.testing.expectEqual(@as(u32, 10), o_disp[0].line);
+    try std.testing.expectEqual(@as(u32, 3), o_disp[0].column);
+
+    // Fenced math inside a blockquote records exact (line, col) for each content line (13:3 and 14:3).
+    const b2 = d.blocks.items[2];
+    try std.testing.expectEqual(Kind.math, b2.kind);
+    const o_fence = d.mathOriginAt(b2.text.start);
+    try std.testing.expectEqual(@as(usize, 2), o_fence.len);
+    try std.testing.expectEqual(@as(u32, 13), o_fence[0].line);
+    try std.testing.expectEqual(@as(u32, 3), o_fence[0].column);
+    try std.testing.expectEqual(@as(u32, 14), o_fence[1].line);
+    try std.testing.expectEqual(@as(u32, 3), o_fence[1].column);
 }

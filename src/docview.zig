@@ -700,7 +700,12 @@ pub const DocView = struct {
             if (!self.addMacros(&sources, &owned, rel, resolved)) missing.append(gpa, rel) catch {};
         }
         if (d.meta.header_includes.len > 0) {
-            sources.append(gpa, .{ .name = "header-includes", .path = self.docPath(), .bytes = d.meta.header_includes }) catch {};
+            sources.append(gpa, .{
+                .name = "header-includes",
+                .path = self.docPath(),
+                .bytes = d.meta.header_includes,
+                .line_numbers = d.meta.header_includes_lines,
+            }) catch {};
         }
         math.setDocumentConfig(d.meta.math_font orelse self.doc_style.computed.math_font, sources.items, missing.items);
     }
@@ -1753,13 +1758,14 @@ pub const DocView = struct {
         if (self.persist_warn_len > 0)
             wl.add(.{ .source = .file, .kind = .unsupported, .origin = "file", .message = self.persistWarning() });
         if (self.doc) |d| {
-            math.collectWarnings(wl);
+            math.collectWarnings(d, wl);
             for (d.diagnostics.items) |md| wl.add(.{
                 .source = .markdown,
                 .kind = .syntax,
                 .origin = "markdown",
                 .location = .{ .line = md.line, .column = md.column },
                 .message = md.message,
+                .block = md.block,
             });
             self.imgs.collectWarnings(d, wl);
             self.doc_style.collectWarnings(wl);

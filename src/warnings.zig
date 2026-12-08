@@ -54,11 +54,25 @@ pub const List = struct {
         return self.items.items.len == 0;
     }
 
-    /// Adds a warning, deduplicating identical (source, kind, origin, file, message, fallback)
-    /// entries so one missing glyph or repeated bad command doesn't flood the list.
+    /// Systemic fallbacks (missing font, glyph substitution, approximations) collapse across
+    /// source locations so one missing font or glyph doesn't flood the warning list.
+    /// Actionable authoring errors keep distinct `(line, column)` locations as separate rows
+    /// so every broken line in the file is listed and clickable.
+    fn collapsesAcrossLocations(kind: qdiag.Kind) bool {
+        return switch (kind) {
+            .missing_font, .font_substitution, .approximation => true,
+            .syntax, .unsupported, .invalid_value, .reference, .limit, .host => false,
+        };
+    }
+
+    /// Adds a warning, deduplicating identical entries so repeated systemic fallbacks or
+    /// duplicate diagnostics at the same location don't flood the list.
     pub fn add(self: *List, e: Entry) void {
+        const collapse_loc = collapsesAcrossLocations(e.kind);
         for (self.items.items) |*cur| {
-            if (cur.source == e.source and cur.kind == e.kind and
+            const same_loc = collapse_loc or
+                (cur.location.line == e.location.line and cur.location.column == e.location.column);
+            if (cur.source == e.source and cur.kind == e.kind and same_loc and
                 std.mem.eql(u8, cur.origin, e.origin) and
                 std.mem.eql(u8, cur.file, e.file) and
                 std.mem.eql(u8, cur.message, e.message) and
@@ -203,7 +217,16 @@ pub const List = struct {
                 n_svg += e.count;
             }
         }
-        w.print("\u{26A0}  {d} warning{s}: ", .{ self.total, if (self.total == 1) "" else "s" }) catch {};
+        if (self.total > self.items.items.len and self.dropped == 0) {
+            // Reconcile headline occurrence count with the deduplicated row count shown in Details.
+            w.print("\u{26A0}  {d} warning{s} ({d} unique): ", .{
+                self.total,
+                if (self.total == 1) "" else "s",
+                self.items.items.len,
+            }) catch {};
+        } else {
+            w.print("\u{26A0}  {d} warning{s}: ", .{ self.total, if (self.total == 1) "" else "s" }) catch {};
+        }
         var first = true;
         appendCat(&w, &first, n_utf8, "UTF-8 error", "UTF-8 errors");
         appendCat(&w, &first, n_file, "file issue", "file issues");
@@ -247,7 +270,10 @@ fn appendEntryForCopy(
     if (file.len > 0) {
         try out.appendSlice(alloc, file);
         if (e.location.line != 0) {
-            const loc = std.fmt.bufPrint(&num_buf, ":{d}:{d}", .{ e.location.line, e.location.column }) catch "";
+            const loc = if (e.location.column != 0)
+                std.fmt.bufPrint(&num_buf, ":{d}:{d}", .{ e.location.line, e.location.column }) catch ""
+            else
+                std.fmt.bufPrint(&num_buf, ":{d}", .{e.location.line}) catch "";
             try out.appendSlice(alloc, loc);
         }
         if (e.file.len == 0 and e.origin.len > 0) {
@@ -287,7 +313,11 @@ fn formatEntryTo(w: *std.Io.Writer, e: Entry) !void {
     }
     try w.writeAll(e.origin);
     if (e.location.line != 0) {
-        try w.print(":{d}:{d}", .{ e.location.line, e.location.column });
+        if (e.location.column != 0) {
+            try w.print(":{d}:{d}", .{ e.location.line, e.location.column });
+        } else {
+            try w.print(":{d}", .{e.location.line});
+        }
     }
     try w.print(": {s}: {s}", .{ e.kind.label(), e.message });
     if (e.fallback.len > 0) try w.print("; {s}", .{e.fallback});
@@ -331,12 +361,54 @@ test "deduplicates identical warnings and summarizes by category" {
 
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "\u{26A0}  3 warnings: 1 math issue, 2 font fallbacks",
+        "\u{26A0}  3 warnings (2 unique): 1 math issue, 2 font fallbacks",
         list.formatSummary(&buf),
     );
     try std.testing.expectEqualStrings(
         "diagram.svg:12:5: font substitution: 'Arial' has no glyph for U+2081; drawn with 'Segoe UI' (\u{00D7}2)",
         List.formatEntry(list.items.items[0], &buf),
+    );
+}
+
+test "actionable syntax errors at distinct locations stay separate rows" {
+    var list: List = .init(std.testing.allocator);
+    defer list.deinit();
+
+    list.add(.{
+        .source = .math,
+        .kind = .syntax,
+        .origin = "math",
+        .location = .{ .line = 41, .column = 65 },
+        .message = "unexpected end of formula, expected '}'",
+        .block = 10,
+    });
+    list.add(.{
+        .source = .math,
+        .kind = .syntax,
+        .origin = "math",
+        .location = .{ .line = 42, .column = 18 },
+        .message = "unexpected end of formula, expected '}'",
+        .block = 10,
+    });
+    // Exact same location still deduplicates with (×2).
+    list.add(.{
+        .source = .math,
+        .kind = .syntax,
+        .origin = "math",
+        .location = .{ .line = 42, .column = 18 },
+        .message = "unexpected end of formula, expected '}'",
+        .block = 10,
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), list.items.items.len);
+    try std.testing.expectEqual(@as(u32, 3), list.total);
+    try std.testing.expectEqual(@as(u32, 1), list.items.items[0].count);
+    try std.testing.expectEqual(@as(u32, 2), list.items.items[1].count);
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "\u{26A0}  3 warnings (2 unique): 3 math issues",
+        list.formatSummary(&buf),
     );
 }
 

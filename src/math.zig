@@ -13,6 +13,7 @@ const qmath = @import("qmath");
 const qdraw = @import("qdraw");
 const qdiag = @import("qdiag");
 const qwin = @import("qwin");
+const dm = @import("doc.zig");
 const warnings = @import("warnings.zig");
 
 const gpa = std.heap.smp_allocator;
@@ -39,6 +40,9 @@ pub const MacroSource = struct {
     /// Optional resolved full path for clipboard copy.
     path: []const u8 = "",
     bytes: []const u8,
+    /// Optional 1-based line number in the originating file for each `\n`-separated line of
+    /// `bytes` (used for front-matter `header-includes` so errors report the actual `.md` line).
+    line_numbers: []const u32 = &.{},
 };
 
 const DiagRecord = struct {
@@ -63,7 +67,17 @@ const CacheEntry = struct {
     }
 };
 
+const SiteUse = struct {
+    /// Unique UTF-16 start offset in `Doc.text` (dedups re-measured lazy blocks and gives document order).
+    text_start: u32,
+    cache_key: u64,
+    block: ?u32,
+    trim_lines: u32,
+    trim_cols: u32,
+};
+
 var cache: std.AutoHashMapUnmanaged(u64, *CacheEntry) = .empty;
+var site_uses: std.AutoHashMapUnmanaged(u32, SiteUse) = .empty;
 var generation: u32 = 0;
 var current_block: ?u32 = null;
 
@@ -139,6 +153,7 @@ pub fn setBlock(block: ?u32) void {
 /// Call before a layout pass; entries not requested during the pass are freed by `endBuild`.
 pub fn beginBuild() void {
     generation +%= 1;
+    site_uses.clearRetainingCapacity();
     var it = cache.valueIterator();
     while (it.next()) |e| e.*.first_block = null;
 }
@@ -170,6 +185,8 @@ pub fn setDocumentConfig(font_name: ?[]const u8, sources: []const MacroSource, m
         h.update(&.{1});
         h.update(s.bytes);
         h.update(&.{0});
+        h.update(std.mem.sliceAsBytes(s.line_numbers));
+        h.update(&.{3});
     }
     h.update(&.{2});
     for (missing_files) |m| {
@@ -224,7 +241,7 @@ pub fn setDocumentConfig(font_name: ?[]const u8, sources: []const MacroSource, m
     defer line_map.deinit(gpa);
     for (sources) |s| {
         if (s.bytes.len == 0) continue;
-        extractMacroLines(s.name, s.path, s.bytes, &filtered, &line_map);
+        extractMacroLines(s.name, s.path, s.bytes, s.line_numbers, &filtered, &line_map);
     }
 
     if (filtered.items.len > 0) {
@@ -282,6 +299,7 @@ pub fn setDocumentConfig(font_name: ?[]const u8, sources: []const MacroSource, m
 }
 
 fn clearCache() void {
+    site_uses.clearRetainingCapacity();
     var it = cache.valueIterator();
     while (it.next()) |e| e.*.deinit();
     cache.clearRetainingCapacity();
@@ -305,20 +323,21 @@ fn lineBraceDelta(line: []const u8) i32 {
 /// Copies macro-definition chunks from a LaTeX preamble (skipping `%` comments and
 /// non-math document commands such as `\usepackage` or `\setmainfont`), supporting
 /// multi-line balanced-brace definitions and recording original line numbers.
-fn extractMacroLines(source_name: []const u8, source_path: []const u8, preamble: []const u8, out: *std.ArrayList(u8), line_map: *std.ArrayList(LineOrigin)) void {
+fn extractMacroLines(source_name: []const u8, source_path: []const u8, preamble: []const u8, line_numbers: []const u32, out: *std.ArrayList(u8), line_map: *std.ArrayList(LineOrigin)) void {
     var pos: usize = 0;
     var src_line: u32 = 0;
     var in_def = false;
     var brace_depth: i32 = 0;
     while (pos < preamble.len) {
         src_line += 1;
+        const orig_line: u32 = if (src_line <= line_numbers.len) line_numbers[src_line - 1] else src_line;
         const nl = std.mem.indexOfScalarPos(u8, preamble, pos, '\n') orelse preamble.len;
         const line = std.mem.trim(u8, preamble[pos..nl], " \t\r");
         pos = @min(nl + 1, preamble.len);
         if (in_def) {
             out.appendSlice(gpa, line) catch return;
             out.append(gpa, '\n') catch return;
-            line_map.append(gpa, .{ .name = source_name, .path = source_path, .orig_line = src_line }) catch return;
+            line_map.append(gpa, .{ .name = source_name, .path = source_path, .orig_line = orig_line }) catch return;
             brace_depth += lineBraceDelta(line);
             if (brace_depth <= 0) {
                 in_def = false;
@@ -334,7 +353,7 @@ fn extractMacroLines(source_name: []const u8, source_path: []const u8, preamble:
             if (qmath.macros.isDefinitionCmd(cmd)) {
                 out.appendSlice(gpa, line) catch return;
                 out.append(gpa, '\n') catch return;
-                line_map.append(gpa, .{ .name = source_name, .path = source_path, .orig_line = src_line }) catch return;
+                line_map.append(gpa, .{ .name = source_name, .path = source_path, .orig_line = orig_line }) catch return;
                 const d = lineBraceDelta(line);
                 if (d > 0) {
                     in_def = true;
@@ -345,8 +364,29 @@ fn extractMacroLines(source_name: []const u8, source_path: []const u8, preamble:
     }
 }
 
+/// Maps a formula-local 1-based `(line, column)` from `qmath` back to the exact 1-based
+/// `(line, column)` in the enclosing Markdown file using `doc_lines` recorded by `doc.zig`.
+fn mapFormulaLocation(doc_lines: []const dm.SrcPos, trim_lines: u32, trim_cols: u32, loc: qdiag.Location) qdiag.Location {
+    if (doc_lines.len == 0) return loc;
+    if (loc.line == 0) {
+        const idx = @min(trim_lines, @as(u32, @intCast(doc_lines.len - 1)));
+        const base = doc_lines[idx];
+        return .{ .line = base.line, .column = base.column + trim_cols };
+    }
+    const idx = trim_lines + (loc.line - 1);
+    if (idx < doc_lines.len) {
+        const base = doc_lines[idx];
+        const extra: u32 = if (loc.line == 1) trim_cols else 0;
+        return .{ .line = base.line, .column = base.column + extra + (loc.column -| 1) };
+    }
+    const last = doc_lines[doc_lines.len - 1];
+    return .{ .line = last.line + (idx - @as(u32, @intCast(doc_lines.len - 1))), .column = loc.column };
+}
+
 /// Appends diagnostics from preamble parsing and all formulas used in the current build to `out`.
-pub fn collectWarnings(out: *warnings.List) void {
+/// When `doc` is provided and formulas were looked up via `getAt`, each formula occurrence is
+/// emitted in document order with its exact line and column in the Markdown source.
+pub fn collectWarnings(doc: ?*const dm.Doc, out: *warnings.List) void {
     for (preamble_diags) |d| {
         out.add(.{
             .source = .math,
@@ -359,6 +399,34 @@ pub fn collectWarnings(out: *warnings.List) void {
             .block = null,
         });
     }
+    if (doc) |d_doc| if (site_uses.count() > 0) {
+        var ordered: std.ArrayList(SiteUse) = .empty;
+        defer ordered.deinit(gpa);
+        var sit = site_uses.valueIterator();
+        while (sit.next()) |u| ordered.append(gpa, u.*) catch {};
+        std.mem.sort(SiteUse, ordered.items, {}, struct {
+            fn lessThan(_: void, a: SiteUse, b: SiteUse) bool {
+                return a.text_start < b.text_start;
+            }
+        }.lessThan);
+        for (ordered.items) |u| {
+            const e = cache.get(u.cache_key) orelse continue;
+            if (e.diags.len == 0) continue;
+            const doc_lines = d_doc.mathOriginAt(u.text_start);
+            for (e.diags) |d| {
+                out.add(.{
+                    .source = .math,
+                    .kind = d.kind,
+                    .origin = "math",
+                    .location = mapFormulaLocation(doc_lines, u.trim_lines, u.trim_cols, d.location),
+                    .message = d.message,
+                    .fallback = d.fallback,
+                    .block = u.block,
+                });
+            }
+        }
+        return;
+    };
     var it = cache.valueIterator();
     while (it.next()) |ep| {
         const e = ep.*;
@@ -380,32 +448,74 @@ pub fn collectWarnings(out: *warnings.List) void {
 /// The formula for a LaTeX source (UTF-16, as stored in the document), or null if qwire
 /// can't typeset it (the caller shows the source instead).
 pub fn get(tex: []const u16, size: f32, display: bool) ?*Formula {
-    const src = trimSpace(tex);
-    if (src.len == 0) return null;
+    return getImpl(tex, size, display, null);
+}
+
+/// Same as `get`, while recording the occurrence's `text_start` in `Doc.text` so diagnostics
+/// map back to the exact Markdown line and column even when identical formulas repeat.
+pub fn getAt(tex: []const u16, size: f32, display: bool, text_start: u32) ?*Formula {
+    return getImpl(tex, size, display, text_start);
+}
+
+fn getImpl(tex: []const u16, size: f32, display: bool, text_start: ?u32) ?*Formula {
+    const tr = trimSpaceWithOffset(tex);
+    if (tr.slice.len == 0) return null;
     var h = std.hash.Wyhash.init(@as(u64, @intFromBool(display)) << 32 | @as(u32, @bitCast(size)));
-    h.update(std.mem.sliceAsBytes(src));
+    h.update(std.mem.sliceAsBytes(tr.slice));
     const key = h.final();
-    if (cache.get(key)) |e| {
-        e.used = generation;
-        if (e.first_block == null) e.first_block = current_block;
-        return e.formula;
-    }
-    const e = createEntry(src, size, display) orelse return null;
-    e.used = generation;
-    e.first_block = current_block;
-    cache.put(gpa, key, e) catch {
-        e.deinit();
-        return null;
+    const e = if (cache.get(key)) |hit| blk: {
+        hit.used = generation;
+        if (hit.first_block == null) hit.first_block = current_block;
+        break :blk hit;
+    } else blk: {
+        const created = createEntry(tr.slice, size, display) orelse return null;
+        created.used = generation;
+        created.first_block = current_block;
+        cache.put(gpa, key, created) catch {
+            created.deinit();
+            return null;
+        };
+        break :blk created;
     };
+    if (text_start) |ts| {
+        site_uses.put(gpa, ts, .{
+            .text_start = ts,
+            .cache_key = key,
+            .block = current_block,
+            .trim_lines = tr.lines,
+            .trim_cols = tr.cols,
+        }) catch {};
+    }
     return e.formula;
 }
 
-fn trimSpace(s: []const u16) []const u16 {
+const Trimmed = struct {
+    slice: []const u16,
+    lines: u32,
+    cols: u32,
+};
+
+fn trimSpaceWithOffset(s: []const u16) Trimmed {
     var a: usize = 0;
     var b: usize = s.len;
-    while (a < b and isSpace(s[a])) a += 1;
+    var lines: u32 = 0;
+    var cols: u32 = 0;
+    while (a < b and isSpace(s[a])) {
+        if (s[a] == '\n' or s[a] == 0x2028) {
+            lines += 1;
+            cols = 0;
+            a += 1;
+        } else if (s[a] == '\r') {
+            lines += 1;
+            cols = 0;
+            a += if (a + 1 < b and s[a + 1] == '\n') 2 else 1;
+        } else {
+            cols += 1;
+            a += 1;
+        }
+    }
     while (b > a and isSpace(s[b - 1])) b -= 1;
-    return s[a..b];
+    return .{ .slice = s[a..b], .lines = lines, .cols = cols };
 }
 
 fn isSpace(c: u16) bool {
@@ -660,7 +770,7 @@ test "qwire math typesets, collects diagnostics, recolours default fg, and draws
 
     var wlist: warnings.List = .init(std.testing.allocator);
     defer wlist.deinit();
-    collectWarnings(&wlist);
+    collectWarnings(null, &wlist);
     try std.testing.expect(wlist.items.items.len >= 2);
     var saw_b10 = false;
     var saw_b11 = false;
@@ -736,7 +846,7 @@ test "qwire math typesets, collects diagnostics, recolours default fg, and draws
     try std.testing.expect(f_macro.width > 10);
     setBlock(null);
     wlist.clear();
-    collectWarnings(&wlist);
+    collectWarnings(null, &wlist);
     var saw_missing_font = false;
     var saw_missing_macros = false;
     for (wlist.items.items) |it| {
@@ -766,9 +876,83 @@ test "qwire math typesets, collects diagnostics, recolours default fg, and draws
     try std.testing.expect(f_sample.width > 50);
     setBlock(null);
     wlist.clear();
-    collectWarnings(&wlist);
+    collectWarnings(null, &wlist);
     try std.testing.expectEqual(@as(usize, 0), wlist.items.items.len);
     setDocumentConfig(null, &.{}, &.{});
+
+    // End-to-end Markdown source-location mapping: 6 distinct broken formulas (matching samples/math.md)
+    // plus a repeated identical broken formula and a multi-line fenced math block inside a blockquote,
+    // and front-matter header-includes error line mapping.
+    {
+        const md_src =
+            "---\n" ++ // 1
+            "title: Math errors\n" ++ // 2
+            "header-includes: |\n" ++ // 3
+            "  \\newcommand{\\ok}{x}\n" ++ // 4
+            "  \\newcommand{\\bad}{\\frac{1}{\n" ++ // 5 (unclosed brace in header-includes)
+            "---\n" ++ // 6
+            "\n" ++ // 7
+            "Formulas that can't be parsed (missing arguments like $\\frac{1}{$, unknown commands, unclosed\n" ++ // 8
+            "groups like $x^{2$ or $\\left( \\frac{a}{b}$, or mismatched braces like $a}b$) fail closed:\n" ++ // 9
+            "\n" ++ // 10
+            "$$\\begin{matrix} a & b \\end{matrx}$$\n" ++ // 11
+            "\n" ++ // 12
+            "$$\\frac{1}{2}}$$\n" ++ // 13
+            "\n" ++ // 14
+            "Repeat identical broken formula: $a}b$.\n" ++ // 15
+            "\n" ++ // 16
+            "> ```math\n" ++ // 17
+            "> a + b\n" ++ // 18
+            "> \\frac{1}{\n" ++ // 19
+            "> ```\n"; // 20
+        const md_doc = try dm.parse(std.testing.allocator, md_src, .github);
+        defer md_doc.deinit();
+
+        setDocumentConfig(null, &.{.{
+            .name = "header-includes",
+            .path = "D:\\docs\\math.md",
+            .bytes = md_doc.meta.header_includes,
+            .line_numbers = md_doc.meta.header_includes_lines,
+        }}, &.{});
+        beginBuild();
+        for (md_doc.blocks.items, 0..) |b, bi| {
+            setBlock(@intCast(bi));
+            if (b.kind == .math) {
+                _ = getAt(md_doc.slice(b.text), 17.6, true, b.text.start);
+            } else {
+                for (md_doc.runsOf(b.runs)) |r| {
+                    if (r.style.math) _ = getAt(md_doc.text.items[r.start..][0..r.len], 17.6, r.style.display, r.start);
+                }
+            }
+        }
+        setBlock(null);
+        wlist.clear();
+        collectWarnings(md_doc, &wlist);
+
+        // Expect exact Markdown line & column for every broken formula in document order:
+        // line 8 ($\frac{1}{$, col 65), line 9 ($x^{2$, col 18; $\left(...$, col 42; $a}b$, col 73),
+        // line 11 (\end{matrx}, col 24), line 13 (\frac{1}{2}}, col 14),
+        // line 15 (repeated $a}b$, col 36), line 19 (blockquoted fenced math, col 12).
+        const expected_lines = [_]u32{ 8, 9, 9, 9, 11, 13, 15, 19 };
+        const expected_cols = [_]u32{ 65, 18, 42, 73, 24, 14, 36, 12 };
+        var found_formula: usize = 0;
+        var saw_header_line5 = false;
+        for (wlist.items.items) |it| {
+            if (std.mem.eql(u8, it.origin, "header-includes")) {
+                if (it.location.line == 5) saw_header_line5 = true;
+                continue;
+            }
+            try std.testing.expect(found_formula < expected_lines.len);
+            try std.testing.expectEqual(expected_lines[found_formula], it.location.line);
+            try std.testing.expectEqual(expected_cols[found_formula], it.location.column);
+            try std.testing.expectEqual(@as(u32, 1), it.count);
+            try std.testing.expect(it.block != null);
+            found_formula += 1;
+        }
+        try std.testing.expectEqual(expected_lines.len, found_formula);
+        try std.testing.expect(saw_header_line5);
+        setDocumentConfig(null, &.{}, &.{});
+    }
 
     beginBuild();
     endBuild();

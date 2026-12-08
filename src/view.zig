@@ -429,7 +429,7 @@ pub const View = struct {
                 const fmt = res.heads[b.level -| 1];
                 it.text = makeText(res, doc, b.text, b.runs, fmt, it.w, s * res.style.heading_scale[b.level -| 1]);
             },
-            .math => if (math.get(doc.slice(b.text), s * res.style.math_scale, true)) |f| {
+            .math => if (math.getAt(doc.slice(b.text), s * res.style.math_scale, true, b.text.start)) |f| {
                 // Display math: centred, with some air above and below.
                 const pad = 0.4 * s;
                 it.formula = f;
@@ -1715,7 +1715,7 @@ fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*
             lay.setBrush(res.brush(.code), range);
         }
         if (r.style.math) {
-            if (math.get(doc.text.items[r.start..][0..r.len], base_size * res.style.math_scale, r.style.display)) |formula| {
+            if (math.getAt(doc.text.items[r.start..][0..r.len], base_size * res.style.math_scale, r.style.display, r.start)) |formula| {
                 lay.setInline(&formula.obj, range);
             } else {
                 // Not valid LaTeX (for qwire): show the source, marked as an error.
