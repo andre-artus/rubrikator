@@ -1160,8 +1160,9 @@ pub const DocView = struct {
         _ = self.v.revealCaretX(d, pos);
         const cr = self.v.caretRect(d, pos) orelse return;
         const pad: f32 = 8;
-        if (cr.y < self.scroll + pad) {
-            self.scrollTo(cr.y - pad);
+        const top_pad = pad + self.v.stickyInset(d, pos); // not under a table's sticky header
+        if (cr.y < self.scroll + top_pad) {
+            self.scrollTo(cr.y - top_pad);
         } else if (cr.y + cr.h > self.scroll + self.viewH() - pad) {
             self.scrollTo(cr.y + cr.h - self.viewH() + pad);
         }
@@ -1446,10 +1447,30 @@ pub const DocView = struct {
         return true;
     }
 
+    /// Left/Right without a caret: scrolls the wide block under the mouse, or else the one
+    /// showing the most on screen, by a wheel notch (`step`), a page, or to its end.
+    fn keyScrollWide(self: *DocView, dir: f32, by: enum { step, page, end }) bool {
+        if (self.doc == null or !self.laidOut()) return false;
+        const r = self.base.contentRect();
+        const under = if (self.mouse_inside and self.inContent(self.mouse))
+            self.v.wideAt(self.mouse.x - r.x, self.mouse.y - r.y + self.scroll)
+        else
+            null;
+        const i = under orelse self.v.wideInView() orelse return false;
+        const it = self.v.items[i];
+        const dx = switch (by) {
+            .step => 3 * self.lineStep(),
+            .page => it.w * 0.8,
+            .end => it.sw,
+        };
+        if (self.v.setScrollX(i, it.sx + dir * dx)) self.base.invalidate();
+        return true;
+    }
+
     /// A press on a wide block's bar: drag the thumb, or page.
     fn onBarDown(self: *DocView, i: usize, p: lt.gfx.Point) void {
         const it = self.v.items[i];
-        const bar = view.hbar(it).?;
+        const bar = view.hbar(it, self.v.view_bottom).?;
         const dx = p.x - self.base.contentRect().x;
         if (dx >= bar.thumb.left and dx < bar.thumb.right) {
             self.hdrag = .{ .block = i, .x0 = p.x, .sx0 = it.sx, .ratio = self.v.barRatio(i) };
@@ -2277,8 +2298,8 @@ pub const DocView = struct {
                 .c => if (!self.copySelection()) return false,
                 .z => self.stepUndo(shift),
                 .y => self.stepUndo(true),
-                .left => if (self.hasCaretOrSelection()) self.moveCaret(.word_left, shift) else return false,
-                .right => if (self.hasCaretOrSelection()) self.moveCaret(.word_right, shift) else return false,
+                .left => if (self.hasCaretOrSelection()) self.moveCaret(.word_left, shift) else return self.keyScrollWide(-1, .page),
+                .right => if (self.hasCaretOrSelection()) self.moveCaret(.word_right, shift) else return self.keyScrollWide(1, .page),
                 .home => if (self.hasCaretOrSelection()) self.moveCaret(.doc_start, shift) else self.scrollTo(0),
                 .end => if (self.hasCaretOrSelection()) self.moveCaret(.doc_end, shift) else self.scrollTo(self.v.height),
                 else => return false,
@@ -2287,8 +2308,8 @@ pub const DocView = struct {
         }
         switch (k.key) {
             .f7 => self.toggleCaretBrowsing(),
-            .left => if (self.hasCaretOrSelection()) self.moveCaret(.char_left, shift) else return false,
-            .right => if (self.hasCaretOrSelection()) self.moveCaret(.char_right, shift) else return false,
+            .left => if (self.hasCaretOrSelection()) self.moveCaret(.char_left, shift) else return self.keyScrollWide(-1, if (shift) .end else .step),
+            .right => if (self.hasCaretOrSelection()) self.moveCaret(.char_right, shift) else return self.keyScrollWide(1, if (shift) .end else .step),
             .up => if (self.hasCaretOrSelection()) self.moveCaret(.line_up, shift) else self.scrollBy(-self.lineStep()),
             .down => if (self.hasCaretOrSelection()) self.moveCaret(.line_down, shift) else self.scrollBy(self.lineStep()),
             .page_up => self.scrollBy(-page),

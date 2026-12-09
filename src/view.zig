@@ -239,20 +239,31 @@ const Item = struct {
 const bar_h: f32 = 4;
 const bar_room: f32 = 12; // extra space under a scrolling table or formula for the bar
 
-pub const HBar = struct { track: d2d.RectF, thumb: d2d.RectF };
+pub const HBar = struct {
+    track: d2d.RectF,
+    thumb: d2d.RectF,
+    floating: bool = false, // pinned to the bottom of the view: the block's bottom is below it
+};
 
-/// The scrollbar of a block that scrolls sideways.
-pub fn hbar(it: Item) ?HBar {
+/// The scrollbar of a block that scrolls sideways. While the block's bottom edge is below the
+/// view (`view_bottom`, document coordinates) the bar floats at the bottom of the view instead,
+/// so a tall wide block can be scrolled without first going to its end.
+pub fn hbar(it: Item, view_bottom: f32) ?HBar {
     if (it.sw <= 0) return null;
     const left = it.x + 6;
     const right = it.x + it.w - 6;
-    const y = it.y + it.h - 4 - bar_h;
+    const home = it.y + it.h - 4 - bar_h;
+    const pinned = view_bottom - 6 - bar_h;
+    // Float only once enough of the block shows for the bar not to hang below its top.
+    const floating = pinned < home and pinned > it.y + 2 * bar_room;
+    const y = if (floating) pinned else home;
     const tw = right - left;
     const thumb_w = @max(24, tw * it.w / (it.w + it.sw));
     const tx = left + (tw - thumb_w) * it.sx / it.sw;
     return .{
         .track = .{ .left = left, .top = y, .right = right, .bottom = y + bar_h },
         .thumb = .{ .left = tx, .top = y, .right = tx + thumb_w, .bottom = y + bar_h },
+        .floating = floating,
     };
 }
 
@@ -300,6 +311,10 @@ pub const View = struct {
     gc_pending: bool = false, // free unused formulas once the first screen is laid out
     bar_hover: ?usize = null, // block whose scrollbar is under the mouse (drawn brighter)
     checkbox_hover: ?usize = null, // block whose task checkbox is under the mouse
+    // The visible part of the document (document coordinates), as of the last `realize`:
+    // where sticky table headers and floating scrollbars go.
+    view_top: f32 = 0,
+    view_bottom: f32 = std.math.floatMax(f32),
 
     pub fn release(v: *View) void {
         for (v.live.items) |i| v.releaseItem(&v.items[i]);
@@ -611,6 +626,8 @@ pub const View = struct {
             v.gc_pending = false;
         }
         if (v.lazy and v.live.items.len > live_cap) v.evict(lo -| 300, hi + 300);
+        v.view_top = scroll.* + view_top;
+        v.view_bottom = scroll.* + view_h;
         return scroll.* != old_scroll or v.height != old_height;
     }
 
@@ -760,7 +777,7 @@ pub const View = struct {
         switch (b.kind) {
             .table => if (it.table) |t| {
                 const lx = std.math.clamp(x - it.x + it.sx, 0, t.col_x[t.col_x.len - 1] - 1);
-                const ly = std.math.clamp(y - it.y, 0, t.row_y[t.row_y.len - 1] - 1);
+                const ly = std.math.clamp(v.unstick(i, y) - it.y, 0, t.row_y[t.row_y.len - 1] - 1);
                 for (doc.cellsOf(b.cells), t.cells) |c, lay| {
                     if (lx < t.col_x[c.col] or lx >= t.col_x[c.col + 1] or ly < t.row_y[c.row] or ly >= t.row_y[c.row + 1]) continue;
                     const l = lay orelse return c.text.start;
@@ -803,7 +820,7 @@ pub const View = struct {
             const t = it.table orelse return null;
             if (it.sw > 0 and (x < it.x or x >= it.x + it.w)) return null;
             const lx = x - it.x + it.sx;
-            const ly = y - it.y;
+            const ly = v.unstick(i, y) - it.y;
             if (lx < 0 or lx >= t.col_x[t.col_x.len - 1] or ly < 0 or ly >= t.row_y[t.row_y.len - 1]) return null;
             for (doc.cellsOf(b.cells), t.cells) |c, lay| {
                 const cx = t.col_x[c.col];
@@ -1140,7 +1157,7 @@ pub const View = struct {
         }
         if (it.table) |t| {
             const lx = x - it.x + it.sx;
-            const ly = y - it.y;
+            const ly = v.unstick(i, y) - it.y;
             for (doc.cellsOf(b.cells), t.cells) |c, lay| {
                 const cx = t.col_x[c.col];
                 const cy = t.row_y[c.row];
@@ -1273,11 +1290,48 @@ pub const View = struct {
                 },
                 .images => paintImages(rt, res, imgs, it),
             }
-            if (hbar(it)) |bar| {
+            if (hbar(it, v.view_bottom)) |bar| {
+                if (bar.floating) {
+                    const back: d2d.RectF = .{ .left = bar.track.left - 3, .top = bar.track.top - 3, .right = bar.track.right + 3, .bottom = bar.track.bottom + 3 };
+                    rt.fillRoundedRect(back, bar_h / 2 + 3, res.brush(.bg));
+                }
                 rt.fillRoundedRect(bar.track, bar_h / 2, res.brush(.rule));
                 rt.fillRoundedRect(bar.thumb, bar_h / 2, res.brush(if (v.bar_hover == i) .text else .muted));
             }
         }
+
+        // A table running past the top of the view repeats its header row there, over
+        // whatever is drawn below it.
+        if (v.itemAt(v.view_top)) |i| if (v.stickyAt(i)) |sy| {
+            paintStickyHead(rt, res, doc, doc.blocks.items[i], v.items[i], v.items[i].table.?, sy, hl);
+        };
+    }
+
+    // --- sticky table headers (document coordinates)
+
+    /// Where block `i`'s table header row is drawn while it sticks to the top of the view.
+    pub fn stickyAt(v: *const View, i: usize) ?f32 {
+        if (i >= v.items.len) return null;
+        const it = v.items[i];
+        const t = it.table orelse return null;
+        return stickyHead(it, t, v.view_top);
+    }
+
+    /// A document y on block `i`'s sticky header, moved to the real header row (for hit tests).
+    fn unstick(v: *const View, i: usize, y: f32) f32 {
+        const sy = v.stickyAt(i) orelse return y;
+        const t = v.items[i].table.?;
+        const head_h = t.row_y[1] - t.row_y[0];
+        return if (y >= sy and y < sy + head_h) v.items[i].y + t.row_y[0] + (y - sy) else y;
+    }
+
+    /// How much of the top of the view a sticky header covers at `pos` (its table's header
+    /// height when one is showing, else 0): to keep a caret there from hiding under it.
+    pub fn stickyInset(v: *const View, doc: *const dm.Doc, pos: u32) f32 {
+        const i = blockAt(doc, pos) orelse return 0;
+        const sy = v.stickyAt(i) orelse return 0;
+        const t = v.items[i].table.?;
+        return @max(0, sy + t.row_y[1] - t.row_y[0] - v.view_top);
     }
 
     // --- horizontal scrolling of wide blocks (document coordinates)
@@ -1289,10 +1343,27 @@ pub const View = struct {
         return if (it.sw > 0 and x >= it.x and x < it.x + it.w) i else null;
     }
 
+    /// The wide block showing the most of its height in the view, if any.
+    pub fn wideInView(v: *const View) ?usize {
+        var best: ?usize = null;
+        var best_h: f32 = 0;
+        var i = v.firstEndingAfter(v.view_top);
+        while (i < v.items.len and v.items[i].y < v.view_bottom) : (i += 1) {
+            const it = v.items[i];
+            if (it.sw <= 0) continue;
+            const h = @min(it.y + it.h, v.view_bottom) - @max(it.y, v.view_top);
+            if (h > best_h) {
+                best = i;
+                best_h = h;
+            }
+        }
+        return best;
+    }
+
     /// The block whose scrollbar is under a point (a little taller than drawn, to be easy to hit).
     pub fn barAt(v: *const View, x: f32, y: f32) ?usize {
         const i = v.wideAt(x, y) orelse return null;
-        const bar = hbar(v.items[i]) orelse return null;
+        const bar = hbar(v.items[i], v.view_bottom) orelse return null;
         return if (y >= bar.track.top - 5 and y < bar.track.bottom + 4 and x >= bar.track.left - 2 and x < bar.track.right + 2) i else null;
     }
 
@@ -1308,7 +1379,7 @@ pub const View = struct {
 
     /// Content pixels per pixel of thumb movement, for dragging block `i`'s scrollbar.
     pub fn barRatio(v: *const View, i: usize) f32 {
-        const bar = hbar(v.items[i]) orelse return 1;
+        const bar = hbar(v.items[i], v.view_bottom) orelse return 1;
         const free = (bar.track.right - bar.track.left) - (bar.thumb.right - bar.thumb.left);
         return if (free > 0) v.items[i].sw / free else 1;
     }
@@ -1693,6 +1764,55 @@ fn paintTable(rt: *d2d.RenderTarget, res: *const Res, doc: *const dm.Doc, b: dm.
         paintHighlights(rt, res, l, c.text, x, y, hl);
         rt.drawText(x, y, l, res.brush(.text));
         if (hl.caret) |cpos| paintCaret(rt, res.brush(.text), l, c.text, cpos, x, y, hl.dpi);
+    }
+}
+
+/// Top of the copy of a table's header row (row 0) that sticks to the top of the view while
+/// the table's top is above it (`view_top`, document coordinates), or null when the real header
+/// shows. Near the table's end the copy slides up with the last row rather than covering what follows.
+fn stickyHead(it: Item, t: *const Table, view_top: f32) ?f32 {
+    const nrows = t.row_y.len -| 1;
+    if (nrows < 2) return null; // nothing under the header to keep it for
+    const head_top = it.y + t.row_y[0];
+    const head_h = t.row_y[1] - t.row_y[0];
+    const body_end = it.y + t.row_y[nrows];
+    if (view_top <= head_top or view_top >= body_end) return null;
+    return @min(view_top, body_end - head_h);
+}
+
+/// The sticky copy of a table's header row, drawn at `y` (see `stickyHead`).
+fn paintStickyHead(rt: *d2d.RenderTarget, res: *const Res, doc: *const dm.Doc, b: dm.Block, it: Item, t: *const Table, y: f32, hl: Highlights) void {
+    const head_h = t.row_y[1] - t.row_y[0];
+    const x0 = it.x - it.sx;
+    const right = x0 + t.col_x[t.col_x.len - 1];
+    // A faint shadow under it, so it reads as floating over the rows.
+    if (res.scratch) |sh| {
+        var c = res.palette.get(.text);
+        var k: f32 = 0;
+        while (k < 3) : (k += 1) {
+            c.a = 0.07 * (3 - k) / 3;
+            sh.setColor(c);
+            rt.fillRect(.{ .left = @max(x0, it.x), .top = y + head_h + k, .right = @min(right, it.x + it.w), .bottom = y + head_h + k + 1 }, sh);
+        }
+    }
+    rt.pushClip(.{ .left = it.x - 1, .top = y, .right = it.x + it.w + 1, .bottom = y + head_h + 1 });
+    defer rt.popClip();
+    const row: d2d.RectF = .{ .left = x0, .top = y, .right = right, .bottom = y + head_h };
+    rt.fillRect(row, res.brush(.bg)); // the header tint may be translucent
+    rt.fillRect(row, res.brush(.table_head));
+    const border = res.brush(.table_border);
+    rt.drawLine(.{ .x = x0, .y = y }, .{ .x = right, .y = y }, border, 1);
+    rt.drawLine(.{ .x = x0, .y = y + head_h }, .{ .x = right, .y = y + head_h }, border, 1);
+    for (t.col_x) |cx| rt.drawLine(.{ .x = x0 + cx, .y = y }, .{ .x = x0 + cx, .y = y + head_h }, border, 1);
+    for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+        if (c.row != 0) continue;
+        const l = lay orelse continue;
+        const tx = x0 + t.col_x[c.col] + theme.cell_pad_x;
+        const ty = y + theme.cell_pad_y;
+        paintInlineCode(rt, res, doc, c.runs, c.text.start, l, tx, ty);
+        paintHighlights(rt, res, l, c.text, tx, ty, hl);
+        rt.drawText(tx, ty, l, res.brush(.text));
+        if (hl.caret) |cpos| paintCaret(rt, res.brush(.text), l, c.text, cpos, tx, ty, hl.dpi);
     }
 }
 
@@ -2298,4 +2418,40 @@ test "view paints block and inline SVGs directly onto Direct2D across zooms and 
         }
         imgs.releaseBitmaps();
     }
+}
+
+test "sticky table header: where it shows and how it slides out" {
+    var col_x = [_]f32{ 0, 100 };
+    var row_y = [_]f32{ 0, 30, 60, 90, 120 };
+    var t: Table = .{ .col_x = &col_x, .row_y = &row_y, .cells = &.{} };
+    const it: Item = .{ .y = 1000, .h = 120 };
+    // View top above the table, or at its header: the real header shows.
+    try std.testing.expectEqual(@as(?f32, null), stickyHead(it, &t, 900));
+    try std.testing.expectEqual(@as(?f32, null), stickyHead(it, &t, 1000));
+    // Inside: sticks to the view top.
+    try std.testing.expectEqual(@as(?f32, 1040), stickyHead(it, &t, 1040));
+    // Near the end: slides up with the last row (never below 120 - 30).
+    try std.testing.expectEqual(@as(?f32, 1090), stickyHead(it, &t, 1100));
+    // Past the table: gone.
+    try std.testing.expectEqual(@as(?f32, null), stickyHead(it, &t, 1120));
+    // A table with only a header row has nothing to keep it for.
+    var one_row = [_]f32{ 0, 30 };
+    t.row_y = &one_row;
+    try std.testing.expectEqual(@as(?f32, null), stickyHead(it, &t, 1010));
+}
+
+test "horizontal scrollbar floats at the view bottom while the block's end is below it" {
+    const it: Item = .{ .x = 0, .y = 1000, .w = 400, .h = 2000, .sw = 400 };
+    // Block bottom visible: at its own bottom edge.
+    const home = hbar(it, 4000).?;
+    try std.testing.expect(!home.floating);
+    try std.testing.expectEqual(@as(f32, 3000 - 4 - bar_h), home.track.top);
+    // Block runs past the view: pinned to the view bottom.
+    const pinned = hbar(it, 1500).?;
+    try std.testing.expect(pinned.floating);
+    try std.testing.expectEqual(@as(f32, 1500 - 6 - bar_h), pinned.track.top);
+    // Only the block's top sliver shows: not yet.
+    try std.testing.expect(!hbar(it, 1010).?.floating);
+    // Narrow blocks have none.
+    try std.testing.expectEqual(@as(?HBar, null), hbar(.{ .w = 400 }, 1500));
 }
