@@ -1,8 +1,8 @@
-//! Full-window SVG lightbox / vector zoom inspector.
-//! Double-clicking any block-level SVG opens it fitted to the window; wheel / +/- zoom
-//! anchored to the pointer (razor-sharp via Direct2D vector playback), drag / arrows pan,
-//! PgUp / PgDn / [ / ] / buttons step through all block SVGs in the document, and Esc or
-//! clicking the dimmed backdrop closes it.
+//! Full-window image lightbox / zoom inspector.
+//! Double-clicking a block-level SVG, or a raster image shrunk to fit its column, opens it
+//! fitted to the window; wheel / +/- zoom anchored to the pointer (SVGs stay razor-sharp via
+//! Direct2D vector playback), drag / arrows pan, PgUp / PgDn / [ / ] / buttons step through
+//! all such images in the document, and Esc or clicking the dimmed backdrop closes it.
 
 const std = @import("std");
 const d2d = @import("d2d.zig");
@@ -14,7 +14,7 @@ const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const gpa = std.heap.smp_allocator;
 
-pub const Button = enum { close, prev, next, zoom_out, zoom_fit, zoom_in };
+pub const Button = enum { close, prev, next, zoom_out, zoom_fit, zoom_actual, zoom_in };
 
 pub const Hit = union(enum) {
     backdrop,
@@ -33,7 +33,7 @@ const hud_fit_w: f32 = 34;
 const hud_btn_h: f32 = 26;
 const hud_pad_x: f32 = 12;
 const hud_gap: f32 = 4;
-const hud_controls_w: f32 = 10 + hud_btn_w + hud_gap + hud_fit_w + hud_gap + hud_btn_w;
+const hud_controls_w: f32 = 10 + hud_btn_w + hud_gap + hud_fit_w + hud_gap + hud_fit_w + hud_gap + hud_btn_w;
 const pan_pad: f32 = 40;
 const stage_top: f32 = 48;
 const stage_bot: f32 = 66;
@@ -46,16 +46,20 @@ fn glyphText(b: Button) []const u16 {
         .zoom_out => L("\u{E738}"), // Remove (-)
         .zoom_in => L("\u{E710}"), // Add (+)
         .zoom_fit => L("Fit"),
+        .zoom_actual => L("1:1"),
     };
 }
 
 pub const Lightbox = struct {
     open: bool = false,
     img: u32 = 0, // current doc.images index
-    items: std.ArrayList(u32) = .empty, // all block-level SVG doc.images indices in document order
+    items: std.ArrayList(u32) = .empty, // the zoomable doc.images indices, in document order
     pos: usize = 0, // index into `items`
 
-    scale: f32 = 1.0, // DIPs per SVG CSS px
+    raster: bool = false, // `img` is a bitmap (1:1 means one image pixel per screen pixel)
+    dpi: f32 = 96, // of the window, kept current by the caller (and by `paint`)
+
+    scale: f32 = 1.0, // DIPs per SVG CSS px / image pixel
     pan_x: f32 = 0, // image centre offset from viewport centre (DIPs)
     pan_y: f32 = 0,
     fitted: bool = true,
@@ -90,13 +94,13 @@ pub const Lightbox = struct {
         for (std.enums.values(Button), &lb.glyphs) |b, *slot| {
             const fmt = switch (b) {
                 .prev, .next => nav_fmt,
-                .zoom_fit => fit_fmt,
+                .zoom_fit, .zoom_actual => fit_fmt,
                 else => icon_fmt,
             } orelse continue;
             const bw: f32 = switch (b) {
                 .close => close_size,
                 .prev, .next => nav_w,
-                .zoom_fit => hud_fit_w,
+                .zoom_fit, .zoom_actual => hud_fit_w,
                 .zoom_out, .zoom_in => hud_btn_w,
             };
             slot.* = dw.createTextLayout(glyphText(b), fmt, bw);
@@ -112,15 +116,15 @@ pub const Lightbox = struct {
         lb.open = false;
     }
 
-    /// Opens the lightbox on block SVG `img_index`, collecting all block-level SVGs in `doc`
-    /// so the user can step through them. Returns true if opened.
-    pub fn openImage(lb: *Lightbox, doc: *const dm.Doc, imgs: *const images.Store, img_index: u32, vw: f32, vh: f32) bool {
-        if (!imgs.isSvgImage(img_index)) return false;
-        lb.collectBlockSvgs(doc, imgs);
-        if (lb.items.items.len == 0) return false;
-        const found = std.mem.indexOfScalar(u32, lb.items.items, img_index) orelse return false;
+    /// Opens the lightbox on `img_index`, one of `items` (the document's zoomable images, in
+    /// order, as `View.zoomableImages` lists them) so the user can step through them.
+    /// Returns true if opened.
+    pub fn openImage(lb: *Lightbox, items: []const u32, imgs: *const images.Store, img_index: u32, vw: f32, vh: f32) bool {
+        const found = std.mem.indexOfScalar(u32, items, img_index) orelse return false;
+        lb.items.clearRetainingCapacity();
+        lb.items.appendSlice(gpa, items) catch return false;
         lb.pos = found;
-        lb.img = img_index;
+        lb.setImage(imgs, img_index);
         lb.open = true;
         lb.clearInput();
         const lk = imgs.look(img_index);
@@ -128,19 +132,25 @@ pub const Lightbox = struct {
         return true;
     }
 
-    /// Refreshes the diagram list after a live reload of the same document. Closes if the
-    /// diagram no longer exists.
-    pub fn syncDocument(lb: *Lightbox, doc: *const dm.Doc, imgs: *const images.Store, vw: f32, vh: f32) void {
+    /// Refreshes the image list (`items`, as for `openImage`) after a live reload of the same
+    /// document. Closes if no image is left.
+    pub fn syncDocument(lb: *Lightbox, items: []const u32, imgs: *const images.Store, vw: f32, vh: f32) void {
         if (!lb.open) return;
-        lb.collectBlockSvgs(doc, imgs);
+        lb.items.clearRetainingCapacity();
+        lb.items.appendSlice(gpa, items) catch {};
         if (lb.items.items.len == 0) {
             lb.close();
             return;
         }
         if (lb.pos >= lb.items.items.len) lb.pos = lb.items.items.len - 1;
-        lb.img = lb.items.items[lb.pos];
+        lb.setImage(imgs, lb.items.items[lb.pos]);
         const lk = imgs.look(lb.img);
         lb.onResize(vw, vh, lk.w, lk.h);
+    }
+
+    fn setImage(lb: *Lightbox, imgs: *const images.Store, img_index: u32) void {
+        lb.img = img_index;
+        lb.raster = !imgs.isSvgImage(img_index);
     }
 
     pub fn close(lb: *Lightbox) void {
@@ -156,28 +166,17 @@ pub const Lightbox = struct {
         lb.backdrop_down = false;
     }
 
-    fn collectBlockSvgs(lb: *Lightbox, doc: *const dm.Doc, imgs: *const images.Store) void {
-        lb.items.clearRetainingCapacity();
-        for (doc.blocks.items) |b| {
-            if (b.kind != .images) continue;
-            for (0..b.images.len) |k| {
-                const idx: u32 = b.images.start + @as(u32, @intCast(k));
-                if (imgs.isSvgImage(idx)) lb.items.append(gpa, idx) catch return;
-            }
-        }
-    }
-
     pub fn hasMultiple(lb: *const Lightbox) bool {
         return lb.items.items.len > 1;
     }
 
-    /// Steps to the previous (`dir < 0`) or next (`dir > 0`) block SVG in the document.
+    /// Steps to the previous (`dir < 0`) or next (`dir > 0`) image in the list.
     pub fn step(lb: *Lightbox, dir: i32, imgs: *const images.Store, vw: f32, vh: f32) bool {
         const n = lb.items.items.len;
         if (n <= 1) return false;
         const next: usize = @intCast(@mod(@as(i64, @intCast(lb.pos)) + dir, @as(i64, @intCast(n))));
         lb.pos = next;
-        lb.img = lb.items.items[next];
+        lb.setImage(imgs, lb.items.items[next]);
         lb.dragging = false;
         lb.drag_moved = false;
         const lk = imgs.look(lb.img);
@@ -211,8 +210,19 @@ pub const Lightbox = struct {
         lb.fitted = true;
     }
 
+    /// The scale for "actual size": one image pixel per screen pixel for a bitmap (so
+    /// independent of display scaling), one DIP per CSS px for an SVG.
+    pub fn naturalScale(lb: *const Lightbox) f32 {
+        return if (lb.raster and lb.dpi > 0) 96.0 / lb.dpi else 1.0;
+    }
+
+    pub fn atNatural(lb: *const Lightbox) bool {
+        return @abs(lb.scale - lb.naturalScale()) <= lb.naturalScale() * 1e-3;
+    }
+
+    /// Actual size, centred.
     pub fn setNaturalScale(lb: *Lightbox, vw: f32, vh: f32, img_w: f32, img_h: f32) void {
-        lb.scale = 1.0;
+        lb.scale = lb.naturalScale();
         lb.pan_x = 0;
         lb.pan_y = 0;
         lb.fitted = false;
@@ -238,11 +248,14 @@ pub const Lightbox = struct {
         lb.clampPan(vw, vh, img_w, img_h);
     }
 
-    /// Double-click toggle: if currently at fit scale, zoom in 2.5× at `(ax, ay)`; else reset to fit.
+    /// Double-click toggle: if currently at fit scale, zoom in at `(ax, ay)` (a bitmap to
+    /// actual size, if that is a real change, else 2.5×); otherwise reset to fit.
     pub fn toggleZoomAt(lb: *Lightbox, vw: f32, vh: f32, img_w: f32, img_h: f32, ax: f32, ay: f32) void {
         const fit = lb.fitScale(vw, vh, img_w, img_h);
         if (lb.fitted or @abs(lb.scale - fit) <= fit * 0.05) {
-            lb.zoomAt(vw, vh, img_w, img_h, ax, ay, 2.5);
+            const to_natural = lb.naturalScale() / lb.scale;
+            const factor: f32 = if (lb.raster and @abs(to_natural - 1) > 0.05) to_natural else 2.5;
+            lb.zoomAt(vw, vh, img_w, img_h, ax, ay, factor);
         } else {
             lb.resetFit(vw, vh, img_w, img_h);
         }
@@ -318,16 +331,18 @@ pub const Lightbox = struct {
                 const top = (vh - nav_h) * 0.5;
                 return .{ .left = vw - edge_pad - nav_w, .top = top, .right = vw - edge_pad, .bottom = top + nav_h };
             },
-            .zoom_out, .zoom_fit, .zoom_in => {
+            .zoom_out, .zoom_fit, .zoom_actual, .zoom_in => {
                 const hr = lb.hudRect(vw, vh);
                 const top = hr.top + (hud_h - hud_btn_h) * 0.5;
                 const right_in = hr.right - 6;
                 const left_in = right_in - hud_btn_w;
-                const left_fit = left_in - hud_gap - hud_fit_w;
+                const left_actual = left_in - hud_gap - hud_fit_w;
+                const left_fit = left_actual - hud_gap - hud_fit_w;
                 const left_out = left_fit - hud_gap - hud_btn_w;
                 return switch (b) {
                     .zoom_out => .{ .left = left_out, .top = top, .right = left_out + hud_btn_w, .bottom = top + hud_btn_h },
                     .zoom_fit => .{ .left = left_fit, .top = top, .right = left_fit + hud_fit_w, .bottom = top + hud_btn_h },
+                    .zoom_actual => .{ .left = left_actual, .top = top, .right = left_actual + hud_fit_w, .bottom = top + hud_btn_h },
                     .zoom_in => .{ .left = left_in, .top = top, .right = left_in + hud_btn_w, .bottom = top + hud_btn_h },
                     else => unreachable,
                 };
@@ -359,6 +374,7 @@ pub const Lightbox = struct {
         dark: bool,
     ) void {
         if (!lb.open) return;
+        lb.dpi = dpi;
         const scratch = res.scratch orelse return;
         // Drawn under the caller's transform: (0, 0) is the top-left of the area it covers.
 
@@ -369,7 +385,7 @@ pub const Lightbox = struct {
             .{ .r = 0.06, .g = 0.09, .b = 0.16, .a = 0.72 });
         rt.fillRect(.{ .left = 0, .top = 0, .right = vw, .bottom = vh }, scratch);
 
-        // 2. SVG canvas card + direct vector playback, tightly clipped to the window.
+        // 2. Image card (SVG: direct vector playback; raster: its bitmap), clipped to the window.
         const lk = imgs.look(lb.img);
         if (lk.w > 0 and lk.h > 0) {
             const ir = lb.imageRect(vw, vh, lk.w, lk.h);
@@ -380,6 +396,12 @@ pub const Lightbox = struct {
                 imgs.beginPaint(rt, dpi);
                 imgs.drawSvgVector(lb.img, rt, ir, vp);
                 imgs.endPaint();
+            } else if (lk.bitmap) |bm| {
+                // Snapped to whole screen pixels so 1:1 is exact; magnified past actual size,
+                // pixels stay square rather than smoothed.
+                const sr = snapToDevice(ir, rt.getTransform(), dpi);
+                const magnified = lb.scale > lb.naturalScale() * 1.001;
+                rt.drawBitmapInterp(bm, sr, if (magnified) d2d.BITMAP_INTERPOLATION_NEAREST_NEIGHBOR else d2d.BITMAP_INTERPOLATION_LINEAR);
             } else {
                 rt.fillRect(ir, res.brush(.code_bg));
             }
@@ -414,7 +436,8 @@ pub const Lightbox = struct {
         const fmt = pill_fmt orelse res.body orelse return;
         var name_buf: [260]u8 = undefined;
         const name = imgs.nameUtf8(lb.img, &name_buf);
-        const pct: u32 = @max(1, @as(u32, @intFromFloat(@round(lb.scale * 100.0))));
+        // Relative to actual size, so 1:1 reads 100% (for a bitmap: on any display scaling).
+        const pct: u32 = @max(1, @as(u32, @intFromFloat(@round(lb.scale / lb.naturalScale() * 100.0))));
 
         var txt_buf: [360]u8 = undefined;
         const label = if (lb.hasMultiple())
@@ -447,7 +470,7 @@ pub const Lightbox = struct {
         const div_x = lb.buttonRect(.zoom_out, vw, vh).left - 6;
         rt.fillRect(.{ .left = div_x, .top = hr.top + 6, .right = div_x + 1, .bottom = hr.bottom - 6 }, res.brush(.rule));
 
-        for ([_]Button{ .zoom_out, .zoom_fit, .zoom_in }) |b| {
+        for ([_]Button{ .zoom_out, .zoom_fit, .zoom_actual, .zoom_in }) |b| {
             const r = lb.buttonRect(b, vw, vh);
             if (lb.pressed == b) {
                 rt.fillRoundedRect(r, 4, res.brush(.rule));
@@ -456,12 +479,27 @@ pub const Lightbox = struct {
             }
             if (lb.glyphs[@intFromEnum(b)]) |gl| {
                 const m = gl.metrics();
-                const ink: @import("theme.zig").Ink = if (b == .zoom_fit and lb.fitted) .muted else .text;
+                const current = (b == .zoom_fit and lb.fitted) or (b == .zoom_actual and lb.atNatural());
+                const ink: @import("theme.zig").Ink = if (current) .muted else .text;
                 rt.drawText(r.left, r.top + (r.bottom - r.top - m.height) * 0.5, gl, res.brush(ink));
             }
         }
     }
 };
+
+/// Moves `r`'s top-left corner onto a whole device pixel (under translation `m`), keeping its
+/// size in device pixels whole too.
+fn snapToDevice(r: d2d.RectF, m: d2d.Matrix3x2F, dpi: f32) d2d.RectF {
+    const k = if (dpi > 0) dpi / 96.0 else 1.0;
+    const left = @round((r.left + m.dx) * k) / k - m.dx;
+    const top = @round((r.top + m.dy) * k) / k - m.dy;
+    return .{
+        .left = left,
+        .top = top,
+        .right = left + @round((r.right - r.left) * k) / k,
+        .bottom = top + @round((r.bottom - r.top) * k) / k,
+    };
+}
 
 fn inRect(r: d2d.RectF, x: f32, y: f32) bool {
     return x >= r.left and x < r.right and y >= r.top and y < r.bottom;
@@ -524,7 +562,50 @@ test "lightbox fit scale, cursor-anchored zoom, pan clamp, and double-click togg
     try std.testing.expectEqual(Hit.image, lb.hitTest(vw, vh, 200, 100, vw * 0.5, vh * 0.5));
 }
 
-test "lightbox opens block SVGs only, steps across diagrams, and paints onto Direct2D" {
+test "lightbox actual size: 1:1 screen pixels for bitmaps, double-click toggles fit and 1:1" {
+    const vw: f32 = 1000;
+    const vh: f32 = 700;
+    const iw: f32 = 3000; // a bitmap bigger than the window
+    const ih: f32 = 2000;
+
+    // Bitmap on a 150% display: actual size is 2/3 DIP per image pixel, and reads 100%.
+    var lb: Lightbox = .{ .open = true, .raster = true, .dpi = 144 };
+    lb.resetFit(vw, vh, iw, ih);
+    try std.testing.expect(!lb.atNatural());
+    lb.setNaturalScale(vw, vh, iw, ih);
+    try std.testing.expectApproxEqAbs(@as(f32, 96.0 / 144.0), lb.scale, 1e-6);
+    try std.testing.expect(lb.atNatural() and !lb.fitted);
+
+    // Double-click at fit goes straight to 1:1 (keeping the point under the pointer), and back.
+    lb.resetFit(vw, vh, iw, ih);
+    lb.toggleZoomAt(vw, vh, iw, ih, 300, 200);
+    try std.testing.expect(lb.atNatural());
+    lb.toggleZoomAt(vw, vh, iw, ih, 300, 200);
+    try std.testing.expect(lb.fitted);
+
+    // An SVG's actual size stays 1 DIP per CSS px, and double-click zooms 2.5×.
+    var sv: Lightbox = .{ .open = true, .raster = false, .dpi = 144 };
+    try std.testing.expectEqual(@as(f32, 1.0), sv.naturalScale());
+    sv.resetFit(vw, vh, 800, 500);
+    const fit = sv.scale;
+    sv.toggleZoomAt(vw, vh, 800, 500, 500, 350);
+    try std.testing.expectApproxEqAbs(fit * 2.5, sv.scale, 0.01);
+
+    // The 1:1 button sits in the HUD between Fit and +.
+    const r = lb.buttonRect(.zoom_actual, vw, vh);
+    try std.testing.expectEqual(Hit{ .button = .zoom_actual }, lb.hitTest(vw, vh, iw, ih, r.left + 3, r.top + 3));
+    try std.testing.expect(lb.buttonRect(.zoom_fit, vw, vh).right <= r.left);
+    try std.testing.expect(r.right <= lb.buttonRect(.zoom_in, vw, vh).left);
+
+    // Snapping lands corners and sizes on whole device pixels (at 150%, under an offset).
+    const m: d2d.Matrix3x2F = .{ .dx = 10.3, .dy = 0.4 };
+    const sr = snapToDevice(.{ .left = 3.1, .top = 7.7, .right = 203.5, .bottom = 107.2 }, m, 144);
+    for ([_]f32{ (sr.left + m.dx) * 1.5, (sr.top + m.dy) * 1.5, (sr.right - sr.left) * 1.5, (sr.bottom - sr.top) * 1.5 }) |dev| {
+        try std.testing.expectApproxEqAbs(@round(dev), dev, 1e-3);
+    }
+}
+
+test "lightbox opens block SVGs and shrunk rasters, steps across them, and paints onto Direct2D" {
     var d2f: ?*d2d.Factory = null;
     try std.testing.expect(d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &d2f)));
     defer d2d.release(d2f.?);
@@ -558,30 +639,20 @@ test "lightbox opens block SVGs only, steps across diagrams, and paints onto Dir
     defer imgs.deinit();
     imgs.sync(doc, resolve);
     imgs.buildPendingSvgsForTest();
+    imgs.decodePendingRastersForTest();
+
+    var res: view.Res = .{ .dw = dw.?, .mono = L("Consolas") };
+    res.buildFormats();
+    defer res.releaseFormats();
 
     var lb: Lightbox = .{};
     lb.init(dw.?);
     defer lb.deinit();
 
-    // Image 0 is inline SVG (not in block list), image 1 is raster PNG -> both rejected.
-    try std.testing.expect(!lb.openImage(doc, &imgs, 0, 900, 650));
-    try std.testing.expect(!lb.openImage(doc, &imgs, 1, 900, 650));
+    var items: std.ArrayList(u32) = .empty;
+    defer items.deinit(gpa);
 
-    // Image 2 is logo.svg (first of 3 block SVGs: logo, features, fractions).
-    try std.testing.expect(lb.openImage(doc, &imgs, 2, 900, 650));
-    try std.testing.expectEqual(@as(usize, 3), lb.items.items.len);
-    try std.testing.expectEqual(@as(usize, 0), lb.pos);
-    try std.testing.expect(lb.step(1, &imgs, 900, 650));
-    try std.testing.expectEqual(@as(usize, 1), lb.pos);
-    try std.testing.expectEqual(@as(u32, 3), lb.img);
-    try std.testing.expect(lb.step(-1, &imgs, 900, 650));
-    try std.testing.expectEqual(@as(usize, 0), lb.pos);
-    try std.testing.expect(lb.step(-1, &imgs, 900, 650)); // wraps to last
-    try std.testing.expectEqual(@as(usize, 2), lb.pos);
 
-    var res: view.Res = .{ .dw = dw.?, .mono = L("Consolas") };
-    res.buildFormats();
-    defer res.releaseFormats();
     const pill_fmt = dw.?.createTextFormat(L("Segoe UI"), d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, 12.5);
     defer if (pill_fmt) |pf| d2d.release(pf);
 
@@ -599,17 +670,62 @@ test "lightbox opens block SVGs only, steps across diagrams, and paints onto Dir
 
         res.createBrushes(rt.?, &@import("theme.zig").dark);
         defer res.releaseBrushes();
+        imgs.decodePendingRastersForTest(); // releaseBitmaps sent the PNG back to pending
+        imgs.realize(rt.?);
+        try std.testing.expect(imgs.look(1).bitmap != null);
 
-        // Paint at fit zoom and deeply zoomed (6×) on both GPU and software render targets.
-        for ([_]f32{ 1.0, 6.0 }) |factor| {
-            if (factor > 1.0) {
-                const lk = imgs.look(lb.img);
-                lb.zoomAt(900, 650, lk.w, lk.h, 450, 325, factor);
+        // Wide column: plate.png (360 px) shows at natural size, so only the block SVGs zoom.
+        {
+            var v: view.View = .{};
+            defer v.release();
+            v.build(&res, doc, &imgs, 900, 0);
+            v.zoomableImages(doc, &imgs, res.zoom, &items, gpa);
+            try std.testing.expectEqualSlices(u32, &.{ 2, 3, 4 }, items.items);
+        }
+        // Image 0 is an inline SVG and image 1 the unshrunk PNG: both rejected.
+        try std.testing.expect(!lb.openImage(items.items, &imgs, 0, 900, 650));
+        try std.testing.expect(!lb.openImage(items.items, &imgs, 1, 900, 650));
+
+        // Image 2 is logo.svg (first of 3 block SVGs: logo, features, fractions).
+        try std.testing.expect(lb.openImage(items.items, &imgs, 2, 900, 650));
+        try std.testing.expectEqual(@as(usize, 3), lb.items.items.len);
+        try std.testing.expectEqual(@as(usize, 0), lb.pos);
+        try std.testing.expect(lb.step(1, &imgs, 900, 650));
+        try std.testing.expectEqual(@as(usize, 1), lb.pos);
+        try std.testing.expectEqual(@as(u32, 3), lb.img);
+        try std.testing.expect(lb.step(-1, &imgs, 900, 650));
+        try std.testing.expectEqual(@as(usize, 0), lb.pos);
+        try std.testing.expect(lb.step(-1, &imgs, 900, 650)); // wraps to last
+        try std.testing.expectEqual(@as(usize, 2), lb.pos);
+
+        // Narrow column: the PNG is shrunk to fit, so it joins the list (in document order) and opens.
+        {
+            var v: view.View = .{};
+            defer v.release();
+            v.build(&res, doc, &imgs, 200, 0);
+            v.zoomableImages(doc, &imgs, res.zoom, &items, gpa);
+            try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, items.items);
+        }
+        try std.testing.expect(lb.openImage(items.items, &imgs, 1, 900, 650));
+        try std.testing.expectEqual(@as(usize, 0), lb.pos);
+        try std.testing.expectEqual(@as(f32, 360), imgs.look(1).w);
+        try std.testing.expectEqualStrings("plate.png", imgs.nameUtf8(1, &.{}));
+
+
+        // Paint the PNG and an SVG at fit zoom and deeply zoomed (6×), on both GPU and
+        // software render targets.
+        for ([_]u32{ 1, 2 }) |img| {
+            try std.testing.expect(lb.openImage(items.items, &imgs, img, 900, 650));
+            for ([_]f32{ 1.0, 6.0 }) |factor| {
+                if (factor > 1.0) {
+                    const lk = imgs.look(lb.img);
+                    lb.zoomAt(900, 650, lk.w, lk.h, 450, 325, factor);
+                }
+                rt.?.beginDraw();
+                rt.?.clear(@import("theme.zig").dark.get(.bg));
+                lb.paint(rt.?, &res, &imgs, pill_fmt, 900, 650, 144, true);
+                try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
             }
-            rt.?.beginDraw();
-            rt.?.clear(@import("theme.zig").dark.get(.bg));
-            lb.paint(rt.?, &res, &imgs, pill_fmt, 900, 650, 144, true);
-            try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
         }
         imgs.releaseBitmaps();
     }

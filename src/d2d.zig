@@ -78,6 +78,7 @@ pub const BitmapProperties = extern struct {
     dpi_y: f32 = 96,
 };
 pub const Bitmap = extern struct { vtbl: *const IUnknownVtbl };
+pub const BITMAP_INTERPOLATION_NEAREST_NEIGHBOR = 0;
 pub const BITMAP_INTERPOLATION_LINEAR = 1;
 pub const DRAW_TEXT_OPTIONS_CLIP = 0x2;
 pub const DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT = 0x4;
@@ -169,6 +170,10 @@ pub const RenderTarget = extern struct {
     }
     pub fn drawBitmap(self: *RenderTarget, b: *Bitmap, dest: RectF) void {
         self.vtbl.DrawBitmap(self, b, &dest, 1, BITMAP_INTERPOLATION_LINEAR, null);
+    }
+    /// `drawBitmap` with a chosen interpolation (`BITMAP_INTERPOLATION_*`).
+    pub fn drawBitmapInterp(self: *RenderTarget, b: *Bitmap, dest: RectF, interp: u32) void {
+        self.vtbl.DrawBitmap(self, b, &dest, 1, interp, null);
     }
     pub fn createBrush(self: *RenderTarget, c: ColorF) ?*SolidColorBrush {
         var out: ?*SolidColorBrush = null;

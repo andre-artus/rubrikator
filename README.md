@@ -10,7 +10,7 @@ Highlights:
 - **Contents** is a heading tree nested by level, synced to scroll position, with its own **filter box**.
 - Both trees have **Expand all** and **Collapse all** (shortcuts, menu items and toolbar buttons) and **right-click menus**.
 - **Search** runs full-text search across the opened folder in the background, grouped by file with highlighted snippets.
-- **Document** supports links (including relative local folder links), images, LaTeX math, inline/block SVG with a vector lightbox, callouts, footnotes, task checkboxes, project CSS (`rubrikator.css`) and LaTeX macros (`macros.tex`), plus a warning bar for every fallback or source error.
+- **Document** supports links (including relative local folder links), images, LaTeX math, inline/block SVG, a zoom lightbox for block SVGs and images scaled down to fit, callouts, footnotes, task checkboxes, project CSS (`rubrikator.css`) and LaTeX macros (`macros.tex`), plus a warning bar for every fallback or source error.
 - Session state is remembered between runs: expanded folders, window placement, zoom, sidebar tab and width, recent folders/files and theme.
 
 Design principles (source first, warnings, installed fonts, project styling): [docs/principles.md](docs/principles.md).
@@ -73,7 +73,7 @@ rubrikator.exe --help           # or -h, /?
 | Ctrl+A, Ctrl+C | Select all, copy (tables tab-separated, formulas as LaTeX) |
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find, next / previous |
 | Ctrl+1 / 2 / 3 | CommonMark / GitHub / Obsidian |
-| Double-click a block SVG | Lightbox: zoom, pan, fit, 100 %, step through the diagrams |
+| Double-click a block SVG, or an image scaled down to fit | Lightbox: zoom, pan, Fit, 1:1 (actual size: one image pixel per screen pixel for bitmaps; also `1`), step through them. Double-clicking a bitmap toggles Fit and 1:1 |
 | Esc | Close the lightbox, find strip or warnings drawer, clear a filter, else close the window |
 | Ctrl+F4, Alt+F4 | Close |
 
@@ -96,7 +96,7 @@ are grouped by file with one-line snippets, and Enter or a click jumps to the ex
 **Document.** Right-click for Copy, Select all, Copy link address (on a link), Copy link to this section, and Open
 containing folder. Supports relative links to Markdown files and local folders (opening the folder's `README.md`
 or `index.md`, or showing the folder in the Files tree when neither exists), images, LaTeX math, callouts,
-footnotes, wide blocks, task checkboxes, the SVG lightbox, warnings, and project styling (`rubrikator.css` and
+footnotes, wide blocks, task checkboxes, the image lightbox, warnings, and project styling (`rubrikator.css` and
 `macros.tex`). See `samples\project` for a styled project, or [geometry-textbook](https://github.com/andre-artus/geometry-textbook/) for a full-length showcase.
 
 **Remembered** in `HKCU\Software\rubrikator`:

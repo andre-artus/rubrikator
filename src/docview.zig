@@ -95,8 +95,10 @@ pub const DocView = struct {
     down_link: ?u32 = null,
     /// The task checkbox pressed (toggled on release over the same one).
     down_checkbox: ?usize = null,
-    /// Double-clicking a block SVG zooms it over the document (diagrams step with PgUp/PgDn).
+    /// Double-clicking a block SVG, or an image shrunk to fit, zooms it over the document
+    /// (PgUp/PgDn step through them).
     lb: lightbox.Lightbox = .{},
+    lb_items: std.ArrayList(u32) = .empty, // scratch for `zoomableImages`
     /// Checkbox toggles written to the file, for Ctrl+Z / Ctrl+Y.
     undo: tasks.ToggleHistory = .{},
     /// Why the last checkbox write failed (shown in the warning bar until a write succeeds).
@@ -221,6 +223,7 @@ pub const DocView = struct {
         const self = wd.as(DocView);
         if (instance == self) instance = null;
         self.lb.deinit();
+        self.lb_items.deinit(gpa);
         self.v.release();
         self.v.arena.deinit();
         if (self.doc) |d| d.deinit();
@@ -1368,7 +1371,7 @@ pub const DocView = struct {
         const pos = self.posAtPoint(b.pos);
         self.expand_hist.clear();
         self.caret_x = null;
-        if (b.clicks >= 2) if (self.blockSvgAtPoint(b.pos)) |img| return self.openLightbox(img);
+        if (b.clicks >= 2) if (self.blockZoomableAtPoint(b.pos)) |img| return self.openLightbox(img);
         if (b.clicks >= 2) {
             const word = d.wordAt(pos);
             self.setSelection(word.start, word.start + word.len);
@@ -1946,17 +1949,23 @@ pub const DocView = struct {
         return d.taskBlockAt(self.caret_pos);
     }
 
-    // --- the SVG lightbox (inside the document area, in local coordinates)
+    // --- the image lightbox (inside the document area, in local coordinates)
 
     pub fn lightboxOpen(self: *const DocView) bool {
         return self.lb.open;
     }
 
-    fn blockSvgAtPoint(self: *const DocView, p: lt.gfx.Point) ?u32 {
+    fn blockZoomableAtPoint(self: *const DocView, p: lt.gfx.Point) ?u32 {
         const d = self.doc orelse return null;
         if (!self.laidOut() or !self.inContent(p)) return null;
         const r = self.base.contentRect();
-        return self.v.blockSvgAt(d, &self.imgs, p.x - r.x, p.y - r.y + self.scroll);
+        return self.v.blockZoomableAt(d, &self.imgs, self.res.zoom, p.x - r.x, p.y - r.y + self.scroll);
+    }
+
+    /// The images the lightbox steps through (block SVGs and shrunk rasters), in document order.
+    fn zoomableImages(self: *DocView, d: *const dm.Doc) []const u32 {
+        self.v.zoomableImages(d, &self.imgs, self.res.zoom, &self.lb_items, gpa);
+        return self.lb_items.items;
     }
 
     const LbView = struct { w: f32, h: f32, iw: f32, ih: f32 };
@@ -1985,7 +1994,8 @@ pub const DocView = struct {
         self.setHoverLink(null);
         self.setCheckboxHover(null);
         const r = self.base.contentRect();
-        if (self.lb.openImage(d, &self.imgs, img, r.w, r.h)) {
+        self.lb.dpi = self.dpi;
+        if (self.lb.openImage(self.zoomableImages(d), &self.imgs, img, r.w, r.h)) {
             self.vbar.base.setVisible(false);
             self.updateCursor();
             self.base.invalidate();
@@ -2004,7 +2014,7 @@ pub const DocView = struct {
         if (!self.lb.open) return;
         const d = self.doc orelse return self.closeLightbox();
         const r = self.base.contentRect();
-        self.lb.syncDocument(d, &self.imgs, r.w, r.h);
+        self.lb.syncDocument(self.zoomableImages(d), &self.imgs, r.w, r.h);
         if (!self.lb.open) {
             self.vbar.base.setVisible(true);
             self.updateCursor();
@@ -2021,6 +2031,7 @@ pub const DocView = struct {
             .zoom_in => self.lb.zoomAt(v.w, v.h, v.iw, v.ih, v.w * 0.5, v.h * 0.5, 1.25),
             .zoom_out => self.lb.zoomAt(v.w, v.h, v.iw, v.ih, v.w * 0.5, v.h * 0.5, 1.0 / 1.25),
             .zoom_fit => self.lb.resetFit(v.w, v.h, v.iw, v.ih),
+            .zoom_actual => self.lb.setNaturalScale(v.w, v.h, v.iw, v.ih),
         }
         self.base.invalidate();
     }

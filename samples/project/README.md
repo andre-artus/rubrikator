@@ -8,7 +8,7 @@ Open this folder (`rubrikator samples\project`) to see how `rubrikator` discover
 |---|---|
 | `rubrikator.css` | Project stylesheet: warm paper/dark slate palette, Cambria body serif, Segoe UI headings, and `:root` `--accent` / `--diagram-fill` variables forwarded into SVG diagrams |
 | `macros.tex` | Project math macros (`\R`, `\vecb`, `\norm`, `\ip`, `\dv`, `\pdv`, `\Tr`, `\rank`, `\proj`, `\argmin`) available to every chapter without repeating YAML front matter |
-| `diagram.svg` | Theme-aware SVG reading `var(--accent)` and `var(--diagram-fill)` from `rubrikator.css` (double-click to open the vector zoom lightbox) |
+| `diagram.svg` | Theme-aware SVG reading `var(--accent)` and `var(--diagram-fill)` from `rubrikator.css` (double-click to open the zoom lightbox) |
 | [chapters/linear-algebra.md](chapters/linear-algebra.md) | Nested chapter inheriting both `../rubrikator.css` and `../macros.tex`, then layering front-matter `css:`, `macros:`, and `header-includes` |
 
 ## Project macros in action {#project-macros}

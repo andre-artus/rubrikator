@@ -683,13 +683,26 @@ pub const Store = struct {
         };
     }
 
-    /// UTF-8 basename of `image_index` for display in UI chrome (e.g. the SVG lightbox).
+    /// True if `image_index` is a local raster image that decoded (its bitmap may still be
+    /// waiting for the next paint's `realize`).
+    pub fn isRasterReady(s: *const Store, image_index: u32) bool {
+        if (image_index >= s.refs.items.len) return false;
+        return switch (s.refs.items[image_index]) {
+            .entry => |i| blk: {
+                const e = s.entries.items[i];
+                break :blk !e.svg and e.state == .ready;
+            },
+            else => false,
+        };
+    }
+
+    /// UTF-8 basename of `image_index` for display in UI chrome (e.g. the image lightbox).
     pub fn nameUtf8(s: *const Store, image_index: u32, buf: []u8) []const u8 {
         _ = buf;
-        if (image_index >= s.refs.items.len) return "image.svg";
+        if (image_index >= s.refs.items.len) return "image";
         return switch (s.refs.items[image_index]) {
             .entry => |i| basenameUtf8(s.entries.items[i].path),
-            else => "image.svg",
+            else => "image",
         };
     }
 
@@ -709,6 +722,19 @@ pub const Store = struct {
                 };
             },
         };
+    }
+
+    /// Synchronously decodes all pending raster entries (for tests); `realize` then makes bitmaps.
+    pub fn decodePendingRastersForTest(s: *Store) void {
+        if (!@import("builtin").is_test) @compileError("test only");
+        const f = s.ensureFactory() orelse return;
+        for (s.entries.items) |*e| {
+            if (e.svg or e.state != .pending or e.pixels != null or e.bitmap != null) continue;
+            if (wic.decode(f, e.path, max_side, gpa)) |p| {
+                e.pixels = p;
+                e.state = .ready;
+            } else e.state = .failed;
+        }
     }
 
     /// Synchronously parses & builds all pending SVG entries (for unit/integration tests).

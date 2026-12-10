@@ -8,7 +8,8 @@ Several images in one paragraph flow side by side and wrap:
 
 ![Tomato](images/tomato.png) ![Basil](images/basil.png) ![Lemon](images/lemon.png)
 
-A wide image is scaled down to fit:
+A wide image is scaled down to fit (double-click it to open it in the lightbox; **1:1** or `1` shows it
+pixel for pixel, and double-clicking the picture there toggles Fit and 1:1):
 
 ![Wide banner](images/wide.jpg)
 
@@ -56,7 +57,8 @@ A logo with only a `viewBox` (shown at its 100 x 100 size) next to a diagram, in
 
 ![Logo](images/logo.svg) ![Wide bar diagram](images/fractions.svg)
 
-A diagram with width/height, gradients, strokes and dashes:
+A diagram with width/height, gradients, strokes and dashes (double-click any block SVG to zoom it; PgUp/PgDn
+step through every zoomable image on the page):
 
 ![Fractions](images/fractions.svg)
 

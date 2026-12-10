@@ -1129,15 +1129,31 @@ pub const View = struct {
     }
 
     /// Document image index of the block-level SVG under document-space point `(x, y)`, if any.
-    pub fn blockSvgAt(v: *const View, doc: *const dm.Doc, imgs: *const images.Store, x: f32, y: f32) ?u32 {
+    /// The block image under (x, y) that the lightbox can open: any block SVG, or a raster
+    /// image shrunk to fit its column.
+    pub fn blockZoomableAt(v: *const View, doc: *const dm.Doc, imgs: *const images.Store, zoom: f32, x: f32, y: f32) ?u32 {
         const i = v.itemAt(y) orelse return null;
         const it = v.items[i];
         if (doc.blocks.items[i].kind != .images) return null;
         for (it.boxes) |bx| {
             if (x < it.x + bx.x or x >= it.x + bx.x + bx.w or y < it.y + bx.y or y >= it.y + bx.y + bx.h) continue;
-            return if (imgs.isSvgImage(bx.img)) bx.img else null;
+            return if (zoomable(imgs, bx.img, bx.w, zoom)) bx.img else null;
         }
         return null;
+    }
+
+    /// Every image `blockZoomableAt` would open, in document order (the lightbox steps through
+    /// them). Uses each block's column width, so it works for blocks not currently realized.
+    pub fn zoomableImages(v: *const View, doc: *const dm.Doc, imgs: *const images.Store, zoom: f32, out: *std.ArrayList(u32), a: std.mem.Allocator) void {
+        out.clearRetainingCapacity();
+        for (doc.blocks.items, 0..) |b, i| {
+            if (b.kind != .images or i >= v.items.len) continue;
+            const col_w = v.items[i].w;
+            for (0..b.images.len) |k| {
+                const idx: u32 = b.images.start + @as(u32, @intCast(k));
+                if (zoomable(imgs, idx, col_w, zoom)) out.append(a, idx) catch return;
+            }
+        }
     }
 
     pub fn linkAt(v: *const View, doc: *const dm.Doc, imgs: *const images.Store, x: f32, y: f32) ?u32 {
@@ -2066,6 +2082,13 @@ const alt_pad: f32 = 10;
 
 /// Flows the images of an image block left to right, wrapping into rows. Images are shown
 /// at their natural size (1 px = 1 DIP, times zoom), scaled down to fit the width.
+/// Whether the lightbox opens image `idx` shown `shown_w` wide: block SVGs always (they're
+/// diagrams worth inspecting), raster images only when shrunk below their natural size.
+fn zoomable(imgs: *const images.Store, idx: u32, shown_w: f32, zoom: f32) bool {
+    if (imgs.isSvgImage(idx)) return true;
+    return imgs.isRasterReady(idx) and imgs.look(idx).w * zoom > shown_w + 0.5;
+}
+
 fn layoutImages(res: *Res, doc: *const dm.Doc, imgs: *const images.Store, b: dm.Block, it: *Item, a: std.mem.Allocator) void {
     const boxes = a.alloc(ImgBox, b.images.len) catch return;
     var x: f32 = 0;
@@ -2404,12 +2427,12 @@ test "view paints block and inline SVGs directly onto Direct2D across zooms and 
             var scroll: f32 = 0;
             _ = v.realize(&res, doc, &imgs, &scroll, 36, 600);
 
-            // Last block is the block-level SVG (features.svg): blockSvgAt hits its box, misses margin & inline text.
+            // Last block is the block-level SVG (features.svg): blockZoomableAt hits its box, misses margin & inline text.
             const img_blk = v.items[v.items.len - 1];
             const bx = img_blk.boxes[0];
-            try std.testing.expectEqual(@as(?u32, bx.img), v.blockSvgAt(doc, &imgs, img_blk.x + bx.x + 10, img_blk.y + bx.y + 10));
-            try std.testing.expectEqual(@as(?u32, null), v.blockSvgAt(doc, &imgs, 2, img_blk.y + 10));
-            try std.testing.expectEqual(@as(?u32, null), v.blockSvgAt(doc, &imgs, v.items[1].tx + 5, v.items[1].ty + 5));
+            try std.testing.expectEqual(@as(?u32, bx.img), v.blockZoomableAt(doc, &imgs, zoom, img_blk.x + bx.x + 10, img_blk.y + bx.y + 10));
+            try std.testing.expectEqual(@as(?u32, null), v.blockZoomableAt(doc, &imgs, zoom, 2, img_blk.y + 10));
+            try std.testing.expectEqual(@as(?u32, null), v.blockZoomableAt(doc, &imgs, zoom, v.items[1].tx + 5, v.items[1].ty + 5));
 
             rt.?.beginDraw();
             rt.?.clear(theme.light.get(.bg));
